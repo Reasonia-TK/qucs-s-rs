@@ -218,16 +218,27 @@ pub fn run(sch_path: &Path, spec: &McSpec) -> Result<McResult, String> {
 
 fn value_at(p: &Plot, vec: &str, x: f64) -> Option<(f64, bool)> {
     let v = p.vector(vec)?;
-    let sc = p.scale();
-    let (re, im) = match sc {
-        Some(sc) if sc.re.len() > 1 => {
+    let (re, im) = match p.scale() {
+        Some(sc) => {
             let s = &sc.re;
             let log = p.kind == "ac" || p.kind == "noise";
             let interp = |ys: &[f64]| -> Option<f64> {
+                if !log || s.len() < 2 {
+                    return sim::interp(s, ys, x);
+                }
+                if s.len() != ys.len() {
+                    return None;
+                }
                 for i in 0..s.len() - 1 {
                     let (a, b) = (s[i], s[i + 1]);
                     if (a <= x && x <= b) || (b <= x && x <= a) {
-                        let t = if log && a > 0.0 && b > 0.0 { (x.ln() - a.ln()) / (b.ln() - a.ln()) } else if b != a { (x - a) / (b - a) } else { 0.0 };
+                        let t = if a == b {
+                            0.0
+                        } else if a > 0.0 && b > 0.0 {
+                            (x.ln() - a.ln()) / (b.ln() - a.ln())
+                        } else {
+                            (x - a) / (b - a)
+                        };
                         return Some(ys[i] + t * (ys[i + 1] - ys[i]));
                     }
                 }
@@ -235,7 +246,7 @@ fn value_at(p: &Plot, vec: &str, x: f64) -> Option<(f64, bool)> {
             };
             (interp(&v.re)?, v.im.as_ref().and_then(|im| interp(im)))
         }
-        _ => (*v.re.first()?, v.im.as_ref().and_then(|i| i.first().copied())),
+        None => (*v.re.first()?, v.im.as_ref().and_then(|i| i.first().copied())),
     };
     match im {
         Some(im) if v.is_complex() => Some((20.0 * (re * re + im * im).sqrt().max(1e-300).log10(), true)),
@@ -264,6 +275,10 @@ fn summarize(runs: &[(usize, Result<SimResult, String>)], params: &[Vec<(String,
     // measurements at points
     let analysis = spec.analysis.clone();
     let first = ok.first().and_then(|r| r.find(analysis.as_deref()).ok().map(|p| p.name.clone()));
+    let nominal_plot = runs.iter().find(|(index, _)| *index == 0)
+        .and_then(|(_, r)| r.as_ref().ok())
+        .filter(|r| r.ok)
+        .and_then(|r| r.find(analysis.as_deref()).ok());
     let mut vectors = spec.vectors.clone();
     if vectors.is_empty() {
         if let Some(r) = ok.first() {
@@ -292,7 +307,7 @@ fn summarize(runs: &[(usize, Result<SimResult, String>)], params: &[Vec<(String,
                     is_db = db;
                 }
             }
-            let nominal = ok.first().and_then(|r| r.find(analysis.as_deref()).ok()).and_then(|p| {
+            let nominal = nominal_plot.and_then(|p| {
                 let x = at.unwrap_or_else(|| p.scale().map(|s| *s.re.last().unwrap_or(&0.0)).unwrap_or(0.0));
                 value_at(p, vname, x).map(|v| v.0)
             });
@@ -460,6 +475,37 @@ pub fn spec_from_json(a: &Value) -> McSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measurements_distinguish_a_failed_nominal_run_and_an_unsampled_point() {
+        let plot = Plot {
+            name: "ac1".into(),
+            base: "ac1".into(),
+            kind: "ac".into(),
+            title: "AC Analysis".into(),
+            vectors: vec![
+                sim::Vector { name: "frequency".into(), unit: "Hz".into(), re: vec![1000.0], im: None },
+                sim::Vector { name: "v(out)".into(), unit: "V".into(), re: vec![2.0], im: None },
+            ],
+            sweep: None,
+        };
+        let successful = SimResult { ok: true, plots: vec![plot], ..Default::default() };
+        let spec = McSpec {
+            vectors: vec!["v(out)".into()],
+            at: vec![1000.0, 1e9],
+            ..Default::default()
+        };
+        let runs = [(0, Err("nominal failed".into())), (1, Ok(successful.clone()))];
+        let result = summarize(&runs, &[], &spec, &[]);
+        assert!(result["measurements"][0]["nominal"].is_null());
+        assert_eq!(result["measurements"][0]["stats"]["mean"], 2.0);
+        assert!(result["measurements"][1]["stats"].is_null());
+
+        let runs = [(0, Ok(successful))];
+        let result = summarize(&runs, &[], &spec, &[]);
+        assert_eq!(result["measurements"][0]["nominal"], 2.0);
+        assert!(result["measurements"][1]["nominal"].is_null());
+    }
     #[test]
     fn spice_numbers() {
         assert_eq!(spice_num("978.5N"), Some(978.5e-9));

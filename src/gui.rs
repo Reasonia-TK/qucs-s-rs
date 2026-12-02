@@ -11,7 +11,7 @@ use crate::sim;
 use crate::theme::{self, Palette};
 use egui::{Align2, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::Instant;
 
 #[path = "gui_sim.rs"]
@@ -162,7 +162,7 @@ struct App {
     find_focus: bool,
     about_open: bool,
     canvas_rect: Rect,
-    op_rx: Option<(u64, Receiver<Result<sim::OperatingPoint, String>>)>,
+    op_job: Option<OpJob>,
     op: Option<OpView>,
     op_window: bool,
     subckt_prompt: Option<String>,
@@ -189,11 +189,29 @@ enum Confirm {
     Quit,
 }
 
+struct OpSource {
+    tab_id: u64,
+    path: PathBuf,
+    schematic: Schematic,
+}
+
+impl OpSource {
+    fn matches(&self, tab_id: u64, doc: &Doc) -> bool {
+        self.tab_id == tab_id
+            && doc.path.as_ref() == Some(&self.path)
+            && self.schematic.components == doc.sch.components
+            && self.schematic.wires == doc.sch.wires
+    }
+}
+
+struct OpJob {
+    source: OpSource,
+    receiver: Receiver<Result<sim::OperatingPoint, String>>,
+}
+
 /// A computed DC operating point and the schematic it belongs to.
 struct OpView {
-    tab_id: u64,
-    comps: Vec<crate::schematic::Component>,
-    wires: Vec<crate::schematic::Wire>,
+    source: OpSource,
     op: sim::OperatingPoint,
 }
 
@@ -642,7 +660,7 @@ impl App {
             find_focus: false,
             about_open: false,
             canvas_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)),
-            op_rx: None,
+            op_job: None,
             op: None,
             op_window: false,
             subckt_prompt: None,
@@ -683,7 +701,7 @@ impl App {
             }
         }
         // screenshot once background work is done
-        let busy = self.op_rx.is_some() || self.sim_job.is_some() || self.simulation.queued;
+        let busy = self.op_job.is_some() || self.sim_job.is_some() || self.simulation.queued;
         if let Some(sh) = self.shot.as_mut() {
             if frame > 30 && !busy && !sh.requested {
                 sh.requested = true;
@@ -1074,42 +1092,27 @@ impl App {
     // ------------------------------------------------------------------ actions
 
     fn rotate_selected(&mut self) {
-        if self.sel.is_empty() {
-            return;
-        }
-        self.doc.checkpoint();
-        for &i in &self.sel.clone() {
-            let c = &mut self.doc.sch.components[i];
-            c.rotate = (c.rotate + 1) % 4;
-            self.doc.default_label_pos(i);
-        }
-        self.reroute_selected();
-        self.changed();
+        self.transform_selected(|c| c.rotate = (c.rotate + 1) % 4);
     }
 
     fn mirror_selected(&mut self) {
+        self.transform_selected(|c| c.mirror = 1 - c.mirror.clamp(0, 1));
+    }
+
+    fn transform_selected(&mut self, transform: impl Fn(&mut crate::schematic::Component)) {
         if self.sel.is_empty() {
             return;
         }
-        self.doc.checkpoint();
-        for &i in &self.sel.clone() {
-            let c = &mut self.doc.sch.components[i];
-            c.mirror = 1 - c.mirror.clamp(0, 1);
-        }
-        self.reroute_selected();
-        self.changed();
-    }
-
-    fn reroute_selected(&mut self) {
-        if !self.auto_reroute {
-            return;
-        }
-        let moves: Vec<(String, i32, i32)> = self.sel.iter().map(|&i| {
-            let c = &self.doc.sch.components[i];
-            (c.name.clone(), c.x, c.y)
-        }).collect();
-        if let Err(e) = self.doc.move_components(&moves, true) {
-            self.status = e;
+        let selected = self.sel.clone();
+        let indices = selected.iter().copied().collect();
+        match self.doc.try_edit(|doc| doc.change_component_geometry(&indices, self.auto_reroute, |doc| {
+            for &i in &selected {
+                transform(&mut doc.sch.components[i]);
+                doc.default_label_pos(i);
+            }
+        })) {
+            Ok(_) => self.changed(),
+            Err(e) => self.status = e,
         }
     }
 
@@ -1176,26 +1179,17 @@ impl App {
     }
 
     fn mirror_y_selected(&mut self) {
-        if self.sel.is_empty() {
-            return;
-        }
-        self.doc.checkpoint();
-        for &i in &self.sel.clone() {
-            crate::edit::mirror_y(&mut self.doc.sch.components[i]);
-            self.doc.default_label_pos(i);
-        }
-        self.reroute_selected();
-        self.changed();
+        self.transform_selected(crate::edit::mirror_y);
     }
 
     fn align_selected(&mut self, mode: &str) {
         match crate::edit::align(&self.doc, &self.sel, mode) {
             Ok(moves) => {
-                self.doc.checkpoint();
-                if let Err(e) = self.doc.move_components(&moves, self.auto_reroute) {
-                    self.status = e;
+                match self.doc.try_edit(|doc| doc.move_components(&moves, self.auto_reroute)) {
+                    Ok(r) if r["moved"].as_u64() != Some(0) => self.changed(),
+                    Ok(_) => {}
+                    Err(e) => self.status = e,
                 }
-                self.changed();
             }
             Err(e) => self.status = e,
         }
@@ -1244,7 +1238,7 @@ impl App {
         self.changed();
     }
 
-    /// Input for operating point and Monte Carlo. Keep edits off disk except for the
+    /// Input for Monte Carlo. Keep edits off disk except for the
     /// calculation's temporary copy, which lives beside the original for relative references.
     fn sim_source(&mut self, kind: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
         if self.finish_buffered_property_edit() {
@@ -1305,43 +1299,58 @@ impl App {
     // ------------------------------------------------------------------ DC operating point
 
     fn run_op(&mut self) {
-        let (p, tmp) = match self.sim_source("op") {
-            Ok(x) => x,
+        if self.finish_buffered_property_edit() {
+            self.auto_save_current();
+        }
+        let Some(path) = self.doc.path.clone() else {
+            self.status = "先に保存してください".into();
+            return;
+        };
+        let source = OpSource { tab_id: self.tab_id, path, schematic: self.doc.sch.clone() };
+        let input = match sim::SimulationInput::new(&source.path, "op", source.schematic.serialize().as_bytes()) {
+            Ok(input) => input,
             Err(e) => {
                 self.status = e;
                 return;
             }
         };
-        let (tx, rx) = channel();
+        let (tx, receiver) = channel();
         std::thread::spawn(move || {
-            let r = sim::operating_point(&p, 120);
-            if let Some(t) = tmp {
-                let _ = std::fs::remove_file(t);
-            }
+            let r = sim::operating_point(input.path(), 120);
+            drop(input);
             let _ = tx.send(r);
         });
-        self.op_rx = Some((self.tab_id, rx));
+        self.op_job = Some(OpJob { source, receiver });
         self.status = "DC 動作点を計算中…".into();
     }
 
     /// The operating point is shown while the schematic is unchanged since it was computed.
     fn op_visible(&self) -> bool {
-        self.op.as_ref().map(|o| o.tab_id == self.tab_id && o.comps == self.doc.sch.components && o.wires == self.doc.sch.wires).unwrap_or(false)
+        self.op.as_ref().is_some_and(|view| view.source.matches(self.tab_id, &self.doc))
     }
 
     fn poll_op(&mut self) {
-        let Some((tid, rx)) = &self.op_rx else { return };
-        let Ok(r) = rx.try_recv() else { return };
-        let tid = *tid;
-        self.op_rx = None;
+        let Some(job) = &self.op_job else { return };
+        let r = match job.receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("計算処理との接続が切れました。".into()),
+        };
+        let Some(job) = self.op_job.take() else { return };
+        if job.source.tab_id != self.tab_id {
+            return;
+        }
+        if !job.source.matches(self.tab_id, &self.doc) {
+            self.status = "計算中に回路図が変更されました。DC 動作点を再計算してください。".into();
+            return;
+        }
         match r {
-            Ok(op) if tid == self.tab_id => {
+            Ok(op) => {
                 let n = op.net_volts.iter().filter(|v| v.is_some()).count();
                 self.status = if op.errors.is_empty() { format!("DC 動作点: {n} ネット") } else { format!("DC 動作点（警告あり）: {}", op.errors.join(" / ")) };
-                self.op = Some(OpView { tab_id: tid, comps: self.doc.sch.components.clone(), wires: self.doc.sch.wires.clone(), op });
+                self.op = Some(OpView { source: job.source, op });
                 self.op_window = true;
             }
-            Ok(_) => {}
             Err(e) => self.status = format!("DC 動作点の計算に失敗: {e}"),
         }
     }
@@ -2156,20 +2165,22 @@ impl App {
             }
             ui.separator();
             if ui.button("⟲ 全再配線").on_hover_text("全ネットを引き直す (交差・折れを最小化)").clicked() {
-                self.doc.checkpoint();
-                match self.doc.reroute(&[]) {
-                    Ok(r) => self.status = format!("再配線: {r}"),
+                match self.doc.try_edit(|doc| doc.reroute(&[])) {
+                    Ok(r) => {
+                        self.status = format!("再配線: {r}");
+                        self.changed();
+                    }
                     Err(e) => self.status = e,
                 }
-                self.changed();
             }
             if ui.button("✨ 整頓").on_hover_text("グリッド吸着・配線結合・ラベル再配置").clicked() {
-                self.doc.checkpoint();
-                match self.doc.tidy(true, false) {
-                    Ok(r) => self.status = format!("整頓: {r}"),
+                match self.doc.try_edit(|doc| doc.tidy(true, false)) {
+                    Ok(r) => {
+                        self.status = format!("整頓: {r}");
+                        self.changed();
+                    }
                     Err(e) => self.status = e,
                 }
-                self.changed();
             }
             if ui.button("🔍 チェック").clicked() {
                 self.show_issue_panel = true;
@@ -3508,11 +3519,14 @@ impl App {
                         self.doc.sch.components[i].x = ox;
                         self.doc.sch.components[i].y = oy;
                     }
-                    self.doc.checkpoint();
-                    if let Err(e) = self.doc.move_components(&finals, self.auto_reroute) {
-                        self.status = e;
+                    match self.doc.try_edit(|doc| doc.move_components(&finals, self.auto_reroute)) {
+                        Ok(r) if r["moved"].as_u64() != Some(0) => self.changed(),
+                        Ok(_) => self.refresh_after_edit(),
+                        Err(e) => {
+                            self.refresh_after_edit();
+                            self.status = e;
+                        }
                     }
-                    self.changed();
                 }
             }
             if let Some(b) = self.box_start.take() {
@@ -3920,5 +3934,17 @@ mod tune_tests {
         assert!(t[0].label.starts_with("R1."), "{}", t[0].label);
         assert_eq!(value_unit("10 pF"), "F");
         assert_eq!(value_unit("1 MegOhm"), "Ohm");
+    }
+
+    #[test]
+    fn operating_point_source_does_not_match_after_edits() {
+        let sch = Schematic::parse(include_str!("../examples/inverting_amp.sch")).unwrap();
+        let path = PathBuf::from("amp.sch");
+        let mut doc = Doc::new(sch, Some(path.clone()));
+        let source = OpSource { tab_id: 7, path, schematic: doc.sch.clone() };
+        assert!(source.matches(7, &doc));
+        assert!(!source.matches(8, &doc));
+        doc.sch.component_mut("R1").unwrap().props[0].value = "20k".into();
+        assert!(!source.matches(7, &doc));
     }
 }

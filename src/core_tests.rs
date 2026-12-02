@@ -108,6 +108,20 @@ fn pin_in_the_middle_of_a_wire_is_not_connected() {
 }
 
 #[test]
+fn router_connects_to_the_interior_of_an_off_grid_wire_in_both_directions() {
+    for terminals in [["net:off", "[100,100]"], ["[100,100]", "net:off"]] {
+        let mut doc = Doc::new(Schematic::new_empty("off_grid"), None);
+        let mut wire = Wire::new(5, 0, 55, 0);
+        wire.set_label("off", 20, -20, (20, 0));
+        doc.sch.wires.push(wire);
+        let report = doc.connect(&terminals.map(str::to_string), None).unwrap();
+        assert!(report.get("failed").is_none(), "{report}");
+        let conn = doc.conn();
+        assert_eq!(conn.point_net.get(&(100, 100)).copied(), conn.net_by_name("off"));
+    }
+}
+
+#[test]
 fn placing_a_resistor_inserts_it_in_series_and_undo_restores_the_wire() {
     let mut doc = Doc::new(Schematic::new_empty("insert"), None);
     let mut wire = Wire::new(0, 100, 200, 100);
@@ -243,6 +257,89 @@ fn moving_parts_reroutes_and_keeps_nets() {
     assert_eq!(nets_before, nets_after);
     let rep = check::check(&d.sch, &c);
     assert_eq!(rep.metrics["errors"], 0, "{:?}", rep.issues);
+}
+
+fn labeled_resistor_net() -> Doc {
+    let mut d = Doc::new(Schematic::new_empty("aliases"), None);
+    for (name, x, y) in [("R1", 100, 100), ("R2", 300, 100), ("R3", 100, 400)] {
+        d.add_component("R", Some(name), x, y, Some(0), None, &none()).unwrap();
+    }
+    for (x1, y, x2, label) in [(130, 100, 200, "first"), (200, 100, 270, "second"), (130, 400, 180, "first")] {
+        let mut wire = Wire::new(x1, y, x2, y);
+        wire.set_label(label, x1 + 10, y - 24, (x1 + 10, y));
+        d.sch.wires.push(wire);
+    }
+    d
+}
+
+#[test]
+fn failed_reroutes_keep_the_original_state_and_undo_history() {
+    let mut d = labeled_resistor_net();
+    d.sch.components[0].x = 103;
+    d.sch.wires[0].x1 = 133;
+    d.dirty = false;
+    let original = d.sch.clone();
+    let move_error = d.try_edit(|d| d.move_components(&[("R2".into(), 340, 100)], true)).unwrap_err();
+    assert!(move_error.contains("no route"), "{move_error}");
+    let reroute_error = d.try_edit(|d| d.reroute(&[])).unwrap_err();
+    assert!(reroute_error.contains("no route"), "{reroute_error}");
+    assert_eq!(d.sch, original);
+    assert!(!d.dirty);
+    assert!(!d.undo());
+}
+
+#[test]
+fn moving_a_wired_pin_onto_another_net_cannot_short_them() {
+    let mut d = labeled_resistor_net();
+    d.sch.wires[2].label = "unrelated".into();
+    let original = d.sch.clone();
+    let error = d.try_edit(|d| d.move_components(&[("R2".into(), 210, 400)], true)).unwrap_err();
+    assert!(error.contains("would short"), "{error}");
+    assert_eq!(d.sch, original);
+}
+
+#[test]
+fn tidying_keeps_a_label_anchored_between_collinear_wires() {
+    let mut d = labeled_resistor_net();
+    let mut node = Wire::new(200, 100, 200, 100);
+    node.set_label("first", 210, 76, (200, 100));
+    d.sch.wires[0].label.clear();
+    d.sch.wires[1].label.clear();
+    d.sch.wires.push(node);
+    d.tidy(false, false).unwrap();
+    let conn = d.conn();
+    assert_eq!(net_of(&conn, "R1.2"), "first");
+    assert_eq!(net_of(&conn, "R2.1"), "first");
+}
+
+#[test]
+fn rerouting_and_tidying_keep_multiple_net_labels_and_remote_connections() {
+    for operation in ["move", "reroute", "tidy", "rotate"] {
+        let mut d = labeled_resistor_net();
+        match operation {
+            "move" => { d.move_components(&[("R2".into(), 340, 100)], true).unwrap(); }
+            "reroute" => { d.reroute(&[]).unwrap(); }
+            "tidy" => {
+                d.sch.components[0].x = 103;
+                d.sch.wires[0].x1 = 133;
+                d.tidy(true, false).unwrap();
+            }
+            "rotate" => {
+                d.change_component_geometry(&HashSet::from([0]), true, |d| {
+                    d.sch.components[0].rotate = 1;
+                }).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let conn = d.conn();
+        let pin = conn.find_pin("R1.2").unwrap();
+        assert_eq!(conn.nets[pin.net].name, "first", "{operation}");
+        assert_eq!(conn.find_pin("R2.1").unwrap().island, pin.island, "{operation}");
+        assert_eq!(conn.find_pin("R3.2").unwrap().net, pin.net, "{operation}");
+        let labels = &conn.islands[pin.island].labels;
+        assert!(labels.iter().any(|s| s == "first"), "{operation}: {labels:?}");
+        assert!(labels.iter().any(|s| s == "second"), "{operation}: {labels:?}");
+    }
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 use crate::library::{self, lib, text_width, FONT_PX, LINE_H};
 use crate::netlist::Connectivity;
-use crate::router::{path_stats, path_wires, Arrive, Costs, Grid, Target, G};
+use crate::router::{path_stats, path_wires, wire_grid_interior, Arrive, Costs, Grid, Target, G};
 use crate::schematic::{read_file, Component, Prop, Schematic, Wire};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -86,12 +86,33 @@ impl Doc {
     }
 
     pub fn checkpoint(&mut self) {
-        self.undo.push(self.sch.clone());
+        self.remember(self.sch.clone());
+    }
+
+    fn remember(&mut self, previous: Schematic) {
+        self.undo.push(previous);
         if self.undo.len() > 200 {
             self.undo.remove(0);
         }
         self.redo.clear();
         self.dirty = true;
+    }
+
+    /// Commit an in-memory schematic edit to the undo history only after it succeeds.
+    pub fn try_edit<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        let previous = self.sch.clone();
+        match edit(self) {
+            Ok(value) => {
+                if self.sch != previous {
+                    self.remember(previous);
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                self.sch = previous;
+                Err(error)
+            }
+        }
     }
     pub fn undo(&mut self) -> bool {
         if let Some(s) = self.undo.pop() {
@@ -170,8 +191,47 @@ impl Doc {
     }
 
     pub fn unique(&self, prefix: &str) -> String {
-        let used: HashSet<String> = self.sch.components.iter().map(|c| c.name.clone()).collect();
-        unique_name(prefix, &used)
+        self.unique_for_type(prefix, None)
+    }
+
+    fn unique_for_type(&self, prefix: &str, typ: Option<&str>) -> String {
+        let used: HashSet<String> = self.sch.components.iter().flat_map(|c| {
+            std::iter::once(c.name.clone()).chain(crate::spice::component_refdes(&c.typ, &c.name))
+        }).map(|name| name.to_ascii_lowercase()).collect();
+        let prefix = if prefix.is_empty() { "X" } else { prefix };
+        for i in 1.. {
+            let candidate = format!("{prefix}{i}");
+            let id = typ.and_then(|typ| crate::spice::component_refdes(typ, &candidate));
+            if !used.contains(&candidate.to_ascii_lowercase())
+                && !id.is_some_and(|id| used.contains(&id.to_ascii_lowercase()))
+            {
+                return candidate;
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn validate_component_name(&self, typ: &str, name: &str, except: Option<usize>) -> Result<(), String> {
+        if name.is_empty() || name.chars().any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '<' | '>')) {
+            return Err("component name must be nonempty and cannot contain whitespace, control characters, quotes, or angle brackets".into());
+        }
+        let id = crate::spice::component_refdes(typ, name);
+        for (index, other) in self.sch.components.iter().enumerate() {
+            if Some(index) == except {
+                continue;
+            }
+            if other.name.eq_ignore_ascii_case(name) {
+                return Err(format!("a component named '{name}' already exists"));
+            }
+            if let Some(id) = &id {
+                if crate::spice::component_refdes(&other.typ, &other.name)
+                    .is_some_and(|other_id| other_id.eq_ignore_ascii_case(id))
+                {
+                    return Err(format!("component names '{name}' and '{}' both produce SPICE element '{id}'", other.name));
+                }
+            }
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------ components
@@ -188,9 +248,7 @@ impl Doc {
     ) -> Result<String, String> {
         let name = match name {
             Some(n) if !n.is_empty() => {
-                if self.sch.component(n).is_some() {
-                    return Err(format!("a component named '{n}' already exists"));
-                }
+                self.validate_component_name(typ, n, None)?;
                 n.to_string()
             }
             _ => {
@@ -204,7 +262,7 @@ impl Doc {
                 } else {
                     library::name_prefix(typ)
                 };
-                self.unique(&prefix)
+                self.unique_for_type(&prefix, Some(typ))
             }
         };
         let mut c = if typ == "Lib" {
@@ -373,29 +431,45 @@ impl Doc {
 
     /// Move components; `reroute` re-draws the nets attached to them.
     pub fn move_components(&mut self, moves: &[(String, i32, i32)], reroute: bool) -> Result<Value, String> {
-        let before = self.conn();
-        let mut nets: Vec<usize> = Vec::new();
+        let mut positions = HashMap::new();
         for (n, x, y) in moves {
             let ci = self.sch.component_index(n).ok_or_else(|| format!("no component '{n}'"))?;
-            for p in before.pins.iter().filter(|p| p.comp == ci) {
-                if !nets.contains(&p.net) {
-                    nets.push(p.net);
-                }
+            positions.insert(ci, (snap(*x), snap(*y)));
+        }
+        positions.retain(|&ci, position| {
+            let c = &self.sch.components[ci];
+            *position != (c.x, c.y)
+        });
+        let moved = positions.len();
+        if moved == 0 {
+            return Ok(if reroute { json!({"moved": 0, "rerouted": []}) } else { json!({"moved": 0}) });
+        }
+        let indices = positions.keys().copied().collect();
+        let report = self.change_component_geometry(&indices, reroute, |doc| {
+            for (ci, (x, y)) in positions {
+                let c = &mut doc.sch.components[ci];
+                c.x = x;
+                c.y = y;
             }
-            let c = &mut self.sch.components[ci];
-            c.x = snap(*x);
-            c.y = snap(*y);
-        }
-        if !reroute {
-            return Ok(json!({"moved": moves.len()}));
-        }
+        })?;
+        Ok(if reroute { json!({"moved": moved, "rerouted": report}) } else { json!({"moved": moved}) })
+    }
+
+    pub fn change_component_geometry(
+        &mut self,
+        indices: &HashSet<usize>,
+        reroute: bool,
+        change: impl FnOnce(&mut Self),
+    ) -> Result<Vec<Value>, String> {
+        let before = reroute.then(|| self.conn());
+        change(self);
+        let Some(before) = before else { return Ok(Vec::new()) };
         // islands touching the moved components, identified by their pins before the move
-        let moved: HashSet<usize> = moves.iter().filter_map(|(n, _, _)| self.sch.component_index(n)).collect();
         let mut groups: Vec<Vec<(usize, usize)>> = Vec::new(); // (comp, pin) per island
         let mut labels: Vec<Vec<String>> = Vec::new();
         let mut drop_wires: HashSet<usize> = HashSet::new();
         for isl in &before.islands {
-            if !isl.pins.iter().any(|&p| moved.contains(&before.pins[p].comp)) {
+            if !isl.pins.iter().any(|&p| indices.contains(&before.pins[p].comp)) {
                 continue;
             }
             groups.push(isl.pins.iter().map(|&p| (before.pins[p].comp, before.pins[p].pin)).collect());
@@ -413,18 +487,49 @@ impl Doc {
             let conn = self.conn();
             let terms: Vec<String> = g
                 .iter()
-                .filter_map(|&(ci, pi)| conn.pins.iter().find(|p| p.comp == ci && p.pin == pi).map(|p| p.label.clone()))
-                .collect();
+                .map(|&(ci, pi)| conn.pins.iter().find(|p| p.comp == ci && p.pin == pi).map(|p| p.label.clone())
+                    .ok_or_else(|| format!("cannot find pin {} on {}", pi + 1, self.sch.components[ci].name)))
+                .collect::<Result<_, _>>()?;
             if terms.len() >= 2 {
-                report.push(self.connect(&terms, None)?);
+                report.push(self.reconnect(&terms)?);
             }
             for lab in l {
-                if let Some(t) = terms.first() {
-                    let _ = self.add_net_label(t, lab);
-                }
+                self.place_net_label(&terms[0], lab, false)?;
             }
         }
-        Ok(json!({"moved": moves.len(), "rerouted": report}))
+        self.verify_routed_nets(&before)?;
+        Ok(report)
+    }
+
+    fn reconnect(&mut self, terms: &[String]) -> Result<Value, String> {
+        let report = self.connect(terms, None)?;
+        if let Some(failed) = report.get("failed") {
+            return Err(format!("cannot restore wiring for {}: no route to {failed}", terms.join(", ")));
+        }
+        Ok(report)
+    }
+
+    fn verify_routed_nets(&self, before: &Connectivity) -> Result<(), String> {
+        let after = self.conn();
+        let by_pin: HashMap<_, _> = after.pins.iter().map(|p| ((p.comp, p.pin), p)).collect();
+        let mut new_by_old = HashMap::new();
+        let mut old_by_new = HashMap::new();
+        for pin in &before.pins {
+            let net = &before.nets[pin.net];
+            if net.pins.len() == 1 && net.wires.is_empty() && !net.named {
+                continue;
+            }
+            let Some(updated) = by_pin.get(&(pin.comp, pin.pin)) else {
+                return Err(format!("rerouting lost {}", pin.label));
+            };
+            if new_by_old.insert(pin.net, updated.net).is_some_and(|old| old != updated.net) {
+                return Err(format!("rerouting would disconnect {} from {}", pin.label, net.name));
+            }
+            if old_by_new.insert(updated.net, pin.net).is_some_and(|old| old != pin.net) {
+                return Err(format!("rerouting would short {} to another net at {}", net.name, pin.label));
+            }
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------ wiring
@@ -523,17 +628,10 @@ impl Doc {
                 let isl = &conn.islands[i];
                 for &wi in &isl.wires {
                     let w = &self.sch.wires[wi];
-                    let (dx, dy) = ((w.x2 - w.x1).signum() * G, (w.y2 - w.y1).signum() * G);
-                    let (mut x, mut y) = (w.x1, w.y1);
-                    loop {
-                        if !starts.iter().any(|s| s.0 == (x, y)) {
-                            starts.push(((x, y), None));
+                    for point in std::iter::once(w.p1()).chain(wire_grid_interior(w)).chain(std::iter::once(w.p2())) {
+                        if !starts.iter().any(|s| s.0 == point) {
+                            starts.push((point, None));
                         }
-                        if (x, y) == (w.x2, w.y2) || (dx == 0 && dy == 0) || (w.x1 != w.x2 && w.y1 != w.y2) {
-                            break;
-                        }
-                        x += dx;
-                        y += dy;
                     }
                 }
                 for &pi in &isl.pins {
@@ -623,14 +721,8 @@ impl Doc {
             }
             t.push(Target { x: w.x1, y: w.y1, arrive: Arrive::Any });
             t.push(Target { x: w.x2, y: w.y2, arrive: Arrive::Any });
-            let (dx, dy) = ((w.x2 - w.x1).signum() * G, (w.y2 - w.y1).signum() * G);
-            if w.is_horizontal() || w.is_vertical() {
-                let (mut x, mut y) = (w.x1 + dx, w.y1 + dy);
-                while (x, y) != (w.x2, w.y2) {
-                    t.push(Target { x, y, arrive: Arrive::Perp(w.is_horizontal()) });
-                    x += dx;
-                    y += dy;
-                }
+            for (x, y) in wire_grid_interior(w) {
+                t.push(Target { x, y, arrive: Arrive::Perp(w.is_horizontal()) });
             }
         }
         t
@@ -667,21 +759,38 @@ impl Doc {
 
     /// Attach a net label to the net of `target` (pin, point or net:name).
     pub fn add_net_label(&mut self, target: &str, label: &str) -> Result<Value, String> {
+        self.place_net_label(target, label, true)
+    }
+
+    fn place_net_label(&mut self, target: &str, label: &str, replace: bool) -> Result<Value, String> {
         let conn = self.conn();
         let t = self.resolve_terminal(&conn, target)?;
+        Ok(self.place_net_label_at(&conn, &t, label, replace))
+    }
+
+    fn place_net_label_at(&mut self, conn: &Connectivity, t: &Terminal, label: &str, replace: bool) -> Value {
         // choose the wire of that island with the best free label spot
-        let island = t.island.or_else(|| self.island_at(&conn, t.x, t.y));
+        let island = t.island.or_else(|| self.island_at(conn, t.x, t.y));
         let mut cands: Vec<usize> = match island {
             Some(i) => conn.islands[i].wires.clone(),
             None => vec![],
         };
         // existing labels on that island are replaced
-        for &wi in &cands {
-            self.sch.wires[wi].label.clear();
+        if replace {
+            for &wi in &cands {
+                self.sch.wires[wi].label.clear();
+            }
         }
+        let point_labels = cands.iter().filter(|&&wi| {
+            let w = &self.sch.wires[wi];
+            w.is_point() && w.p1() == (t.x, t.y) && !w.label.is_empty()
+        }).count() as i32;
+        // Keep the first label as the net name when restoring several aliases.
+        let first_free = cands.iter().rposition(|&wi| !self.sch.wires[wi].label.is_empty()).map_or(0, |i| i + 1);
+        cands.drain(..first_free);
         cands.retain(|&wi| !self.sch.wires[wi].is_point());
         let tw = text_width(label, FONT_PX);
-        let obstacles = self.obstacles(&conn);
+        let obstacles = self.obstacles(conn);
         let mut best: Option<(f64, usize, i32, i32, i32, i32)> = None;
         for &wi in &cands {
             let w = &self.sch.wires[wi];
@@ -689,9 +798,7 @@ impl Doc {
             if len == 0 {
                 continue;
             }
-            let steps = (len / 10).max(1);
-            for s in 0..=steps {
-                let off = s * 10;
+            for off in (0..=len).step_by(10).chain((len % 10 != 0).then_some(len)) {
                 let (ax, ay) = if w.is_horizontal() {
                     (w.x1 + off * (w.x2 - w.x1).signum(), w.y1)
                 } else {
@@ -718,16 +825,16 @@ impl Doc {
             Some((_, wi, lx, ly, ax, ay)) => {
                 let w = &mut self.sch.wires[wi];
                 w.set_label(label, lx, ly, (ax, ay));
-                Ok(json!({"label": label, "wire": [w.x1, w.y1, w.x2, w.y2]}))
+                json!({"label": label, "wire": [w.x1, w.y1, w.x2, w.y2]})
             }
             None => {
                 // no wire: node label = zero-length wire at the point
                 let mut w = Wire::new(t.x, t.y, t.x, t.y);
                 w.label = label.to_string();
                 w.lx = t.x + 6;
-                w.ly = t.y - 22;
+                w.ly = t.y - 22 - point_labels * 16;
                 self.sch.wires.push(w);
-                Ok(json!({"label": label, "node": [t.x, t.y]}))
+                json!({"label": label, "node": [t.x, t.y]})
             }
         }
     }
@@ -760,7 +867,10 @@ impl Doc {
         } else {
             let mut v = Vec::new();
             for n in names {
-                v.push(conn.net_by_name(n).ok_or_else(|| format!("no net '{n}'"))?);
+                let index = conn.net_by_name(n).ok_or_else(|| format!("no net '{n}'"))?;
+                if !v.contains(&index) {
+                    v.push(index);
+                }
             }
             v
         };
@@ -788,24 +898,20 @@ impl Doc {
         });
         jobs.sort_by_key(|j| j.2);
         let all_nets: Vec<Vec<String>> = jobs.iter().map(|j| j.0.clone()).collect();
-        let flipped = self.optimize_flips(&all_nets);
+        let flipped = if names.is_empty() { self.optimize_flips(&all_nets) } else { Vec::new() };
         let mut out = Vec::new();
-        let mut failed = Vec::new();
         for (pins, labels, _) in jobs {
             if pins.len() >= 2 {
-                let r = self.connect(&pins, None)?;
-                if let Some(f) = r.get("failed") {
-                    failed.push(json!({"pins": pins, "failed": f}));
-                }
-                out.push(r);
+                out.push(self.reconnect(&pins)?);
             }
             for l in labels {
-                self.add_net_label(&pins[0], &l)?;
+                self.place_net_label(&pins[0], &l, false)?;
             }
         }
-        let gain = self.improve_routes(2);
+        let gain = if names.is_empty() { self.improve_routes(2) } else { 0 };
         let relabeled = self.fix_label_collisions();
-        Ok(json!({"nets_rerouted": out.len(), "failed": failed, "flipped": flipped, "improvement": gain, "labels_moved": relabeled}))
+        self.verify_routed_nets(&conn)?;
+        Ok(json!({"nets_rerouted": out.len(), "failed": [], "flipped": flipped, "improvement": gain, "labels_moved": relabeled}))
     }
 
     /// Before routing: turn symmetric two-pin parts (R, C, L) by 180° when that brings
@@ -931,12 +1037,8 @@ impl Doc {
                     k += 1;
                     keep
                 });
-                let ok = self.connect(&g, None).map(|r| r.get("failed").is_none()).unwrap_or(false);
-                if ok {
-                    for l in &labels {
-                        let _ = self.add_net_label(&g[0], l);
-                    }
-                }
+                let ok = self.reconnect(&g).is_ok()
+                    && labels.iter().all(|l| self.place_net_label(&g[0], l, false).is_ok());
                 let cost = self.wiring_cost();
                 if ok && cost < best {
                     best = cost;
@@ -956,14 +1058,15 @@ impl Doc {
     pub fn tidy(&mut self, relabel: bool, reroute: bool) -> Result<Value, String> {
         let mut actions = Vec::new();
         // snap components to grid
-        for c in self.sch.components.iter_mut() {
+        let mut moves = Vec::new();
+        for c in &self.sch.components {
             let (x, y) = (snap(c.x), snap(c.y));
             if (x, y) != (c.x, c.y) {
                 actions.push(format!("snapped {} to grid", c.name));
-                c.x = x;
-                c.y = y;
+                moves.push((c.name.clone(), x, y));
             }
         }
+        self.move_components(&moves, true)?;
         let n0 = self.sch.wires.len();
         self.sch.wires = normalize_wires(std::mem::take(&mut self.sch.wires), &self.conn_pins_points());
         if self.sch.wires.len() != n0 {
@@ -981,17 +1084,21 @@ impl Doc {
             }
             let conn = self.conn();
             let mut jobs = Vec::new();
-            for isl in &conn.islands {
-                for l in &isl.labels {
-                    if let Some(&wi) = isl.wires.first() {
-                        let w = &self.sch.wires[wi];
-                        jobs.push((format!("[{},{}]", w.x1, w.y1), l.clone()));
-                    }
+            for (i, isl) in conn.islands.iter().enumerate() {
+                if let Some(&wi) = isl.wires.first().filter(|_| !isl.labels.is_empty()) {
+                    let w = &self.sch.wires[wi];
+                    jobs.push((Terminal { x: w.x1, y: w.y1, dir: None, island: Some(i), desc: String::new() }, isl));
                 }
             }
-            for (t, l) in jobs {
-                let _ = self.add_net_label(&t, &l);
+            for (terminal, island) in jobs {
+                for &wi in &island.wires {
+                    self.sch.wires[wi].label.clear();
+                }
+                for l in &island.labels {
+                    self.place_net_label_at(&conn, &terminal, l, false);
+                }
             }
+            self.sch.wires.retain(|w| !w.is_point() || !w.label.is_empty());
             actions.push("re-placed component and net labels".into());
         }
         Ok(json!({"actions": actions}))
@@ -1130,9 +1237,10 @@ pub fn snap(v: i32) -> i32 {
 
 pub fn unique_name(prefix: &str, used: &HashSet<String>) -> String {
     let p = if prefix.is_empty() { "X" } else { prefix };
+    let used: HashSet<String> = used.iter().map(|name| name.to_ascii_lowercase()).collect();
     for i in 1.. {
         let n = format!("{p}{i}");
-        if !used.contains(&n) {
+        if !used.contains(&n.to_ascii_lowercase()) {
             return n;
         }
     }
@@ -1252,6 +1360,7 @@ pub fn normalize_wires(mut wires: Vec<Wire>, pins: &HashSet<(i32, i32)>) -> Vec<
         let key = if w.p1() <= w.p2() { (w.p1(), w.p2()) } else { (w.p2(), w.p1()) };
         seen.insert(key) || !w.label.is_empty()
     });
+    let labeled_points: HashSet<_> = wires.iter().filter(|w| w.is_point()).map(Wire::p1).collect();
     loop {
         let mut deg: HashMap<(i32, i32), usize> = HashMap::new();
         for w in &wires {
@@ -1273,7 +1382,7 @@ pub fn normalize_wires(mut wires: Vec<Wire>, pins: &HashSet<(i32, i32)>) -> Vec<
                 }
                 let shared = [a.p1(), a.p2()].into_iter().find(|p| *p == b.p1() || *p == b.p2());
                 if let Some(s) = shared {
-                    if deg.get(&s).copied().unwrap_or(0) != 2 || pins.contains(&s) {
+                    if deg.get(&s).copied().unwrap_or(0) != 2 || pins.contains(&s) || labeled_points.contains(&s) {
                         continue;
                     }
                     let ao = if a.p1() == s { a.p2() } else { a.p1() };

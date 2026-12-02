@@ -2,12 +2,10 @@ use super::{App, Tool};
 use crate::diagram::{self, DiagramKind, DiagramSpec};
 use crate::doc::Doc;
 use crate::schematic::Schematic;
-use crate::sim::{self, Plot, SimResult};
+use crate::sim::{self, Plot, SimResult, SimulationInput};
 use egui::{Context, Ui};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 struct RunSource {
@@ -40,39 +38,6 @@ struct Run {
     number: u64,
     source: RunSource,
     result: SimResult,
-}
-
-struct SimulationInput(PathBuf);
-
-impl SimulationInput {
-    fn new(source: &RunSource) -> Result<Self, String> {
-        // Keep the snapshot beside the project so relative subcircuits and models resolve.
-        // A unique name lets us capture the exact editor contents even when the file changes.
-        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
-        let serial = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-        let since_epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let kind = format!("gui-{}-{since_epoch}-{serial}", std::process::id());
-        let path = sim::unsaved_copy_path(&source.path, &kind)?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let input = Self(path);
-        let written = file.write_all(source.schematic.serialize().as_bytes());
-        drop(file);
-        written.map_err(|e| format!("{}: {e}", input.0.display()))?;
-        Ok(input)
-    }
-}
-
-impl Drop for SimulationInput {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 enum Blocker {
@@ -355,7 +320,7 @@ impl App {
             schematic: self.doc.sch.clone(),
             state,
         };
-        let input = match SimulationInput::new(&source) {
+        let input = match SimulationInput::new(&source.path, "gui", source.schematic.serialize().as_bytes()) {
             Ok(input) => input,
             Err(error) => {
                 self.simulation.blocker = Some(Blocker::Snapshot(error));
@@ -366,7 +331,7 @@ impl App {
         let (sender, receiver) = channel();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
-            let result = sim::simulate(&input.0, 300);
+            let result = sim::simulate(input.path(), 300);
             drop(input);
             let _ = sender.send(result);
             repaint.request_repaint();
@@ -1058,8 +1023,8 @@ mod tests {
             schematic: current.clone(),
             state: SourceState::Saved,
         };
-        let input = SimulationInput::new(&source).unwrap();
-        let snapshot = input.0.clone();
+        let input = SimulationInput::new(&source.path, "gui", source.schematic.serialize().as_bytes()).unwrap();
+        let snapshot = input.path().to_path_buf();
         assert_eq!(snapshot.parent(), path.parent());
         assert_ne!(snapshot, path);
         current.component_mut("R1").unwrap().props[0].value = "20k".into();

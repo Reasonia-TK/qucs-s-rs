@@ -8,7 +8,7 @@
 
 use crate::library::{place, Placed};
 use crate::schematic::Schematic;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -187,11 +187,21 @@ impl Connectivity {
                 }
             }
         }
+        let reserved: HashSet<_> = by_label.keys().map(String::as_str)
+            .chain(sch.components.iter().filter(|c| c.typ == "VProbe" && c.active & 3 == 1).map(|c| c.name.as_str()))
+            .map(str::to_ascii_lowercase)
+            .collect();
         let mut k = 1;
         for n in nets.iter_mut() {
             if n.name.is_empty() {
-                n.name = format!("_net{k}");
-                k += 1;
+                loop {
+                    let name = format!("_net{k}");
+                    k += 1;
+                    if !reserved.contains(&name) {
+                        n.name = name;
+                        break;
+                    }
+                }
             }
         }
         let mut point_net = HashMap::new();

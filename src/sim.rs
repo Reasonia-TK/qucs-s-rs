@@ -2,10 +2,13 @@
 //! ngspice runs in batch mode and the raw / print outputs are parsed.
 
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -14,6 +17,25 @@ use std::os::windows::process::CommandExt;
 const NO_WINDOW: u32 = 0x0800_0000;
 
 const QUCS_NETLIST_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct SimulationDeadline {
+    started: Instant,
+    timeout: Duration,
+}
+
+impl SimulationDeadline {
+    fn new(timeout_s: u64) -> Self {
+        Self { started: Instant::now(), timeout: Duration::from_secs(timeout_s) }
+    }
+
+    fn remaining(&self, stage: &str) -> Result<Duration, String> {
+        let remaining = self.timeout.saturating_sub(self.started.elapsed());
+        if remaining.is_zero() {
+            return Err(format!("simulation timed out after {} s while {stage}", self.timeout.as_secs()));
+        }
+        Ok(remaining)
+    }
+}
 
 fn first_existing(c: &[Option<PathBuf>]) -> Option<PathBuf> {
     c.iter().flatten().find(|p| p.is_file()).cloned()
@@ -79,8 +101,17 @@ pub fn netlist(sch_path: &Path, out: &Path) -> Result<String, String> {
 }
 
 pub fn netlist_with_preference(sch_path: &Path, out: &Path, pref: &str) -> Result<String, String> {
+    netlist_with_deadline(sch_path, out, pref, None)
+}
+
+fn netlist_with_deadline(
+    sch_path: &Path,
+    out: &Path,
+    pref: &str,
+    deadline: Option<&SimulationDeadline>,
+) -> Result<String, String> {
     if pref == "qucs-s" || pref == "qucs" {
-        return netlist_qucs_s(sch_path, out);
+        return run_qucs_netlister(&qucs_s_path()?, sch_path, out, deadline);
     }
     match crate::spice::build_file(sch_path, crate::spice::Mode::Simulations) {
         Ok((n, _)) => {
@@ -90,24 +121,31 @@ pub fn netlist_with_preference(sch_path: &Path, out: &Path, pref: &str) -> Resul
             fs::write(out, &n.text).map_err(|e| format!("{}: {e}", out.display()))?;
             Ok(n.text)
         }
-        Err(missing) => {
-            let reason = format!("the built-in netlister cannot translate: {}", missing.join(", "));
+        Err(crate::spice::BuildError::Invalid(error)) => Err(error),
+        Err(error) => {
+            let reason = error.to_string();
             if pref == "builtin" {
                 return Err(reason);
             }
             let q = qucs_s_path().map_err(|e| format!("{reason}\n{e}"))?;
-            run_qucs_netlister(&q, sch_path, out).map_err(|e| format!("{reason}\n{e}"))
+            run_qucs_netlister(&q, sch_path, out, deadline).map_err(|e| format!("{reason}\n{e}"))
         }
     }
 }
 
 /// Netlist a saved schematic with qucs-s.
 pub fn netlist_qucs_s(sch_path: &Path, out: &Path) -> Result<String, String> {
-    run_qucs_netlister(&qucs_s_path()?, sch_path, out)
+    run_qucs_netlister(&qucs_s_path()?, sch_path, out, None)
 }
 
-fn run_qucs_netlister(q: &Path, sch_path: &Path, out: &Path) -> Result<String, String> {
+fn run_qucs_netlister(
+    q: &Path,
+    sch_path: &Path,
+    out: &Path,
+    deadline: Option<&SimulationDeadline>,
+) -> Result<String, String> {
     let sch_path = canonical(sch_path)?;
+    crate::spice::validate_file_node_names(&sch_path)?;
     let parent = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -126,6 +164,10 @@ fn run_qucs_netlister(q: &Path, sch_path: &Path, out: &Path) -> Result<String, S
     // pipe that a descendant process may still have open.
     let log = fs::File::create(&log_path).map_err(|e| format!("cannot create Qucs-S log: {e}"))?;
     let stderr = log.try_clone().map_err(|e| format!("cannot redirect Qucs-S diagnostics: {e}"))?;
+    let timeout = match deadline {
+        Some(deadline) => QUCS_NETLIST_TIMEOUT.min(deadline.remaining("preparing qucs-s")?),
+        None => QUCS_NETLIST_TIMEOUT,
+    };
     let mut child = cmd(q)
         .args(["-n", "--ngspice", "-i"])
         .arg(&sch_path)
@@ -148,18 +190,23 @@ fn run_qucs_netlister(q: &Path, sch_path: &Path, out: &Path) -> Result<String, S
             format!("{message}\n{}", log.trim())
         }
     };
-    let status = wait_for_process(&mut child, "qucs-s", QUCS_NETLIST_TIMEOUT).map_err(diagnostic)?;
+    let status = wait_for_process(&mut child, "qucs-s", timeout).map_err(diagnostic)?;
     if !status.success() {
         return Err(diagnostic(status.to_string()));
     }
     let bytes = fs::read(&net_path)
         .map_err(|e| diagnostic(format!("cannot read generated netlist: {e}")))?;
-    let net = String::from_utf8_lossy(&bytes);
+    let mut net = String::from_utf8_lossy(&bytes).into_owned();
     if !net.lines().any(|line| line.trim().eq_ignore_ascii_case(".end")) {
         return Err(diagnostic("generated netlist is empty or incomplete (missing .end)".into()));
     }
+    if let Some(dir) = sch_path.parent() {
+        if bind_project_spice_files(&mut net, dir).map_err(diagnostic)? {
+            fs::write(&net_path, &net).map_err(|e| diagnostic(format!("cannot update generated netlist: {e}")))?;
+        }
+    }
     fs::rename(&net_path, out).map_err(|e| format!("cannot write netlist {}: {e}", out.display()))?;
-    Ok(net.into_owned())
+    Ok(net)
 }
 
 fn wait_for_process(child: &mut Child, name: &str, timeout: Duration) -> Result<ExitStatus, String> {
@@ -216,9 +263,127 @@ mod tests {
             Err(NO_ANALYSIS_OUTPUT.into())
         );
         assert_eq!(
+            simulation_outputs(".control\nop\nprint   > dc.print\nexit\n.endc\n"),
+            Err(NO_ANALYSIS_OUTPUT.into())
+        );
+        assert_eq!(
+            simulation_outputs(".control\nop\nPRINT\tv(out) >> dc.print\n.endc\n"),
+            Ok(vec!["dc.print".into()])
+        );
+        assert_eq!(
             simulation_outputs(".control\nac dec 10 1 100\nwrite ac.plot v(out)\n.endc\n"),
             Ok(vec!["ac.plot".into()])
         );
+    }
+
+    #[test]
+    fn a_busy_workspace_obeys_the_simulation_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_workspace(dir.path(), &SimulationDeadline::new(2)).unwrap();
+        let deadline = SimulationDeadline { started: Instant::now(), timeout: Duration::from_millis(100) };
+        let error = lock_workspace(dir.path(), &deadline).unwrap_err();
+        assert!(error.contains("waiting for the simulation workspace lock"));
+        drop(held);
+        assert!(lock_workspace(dir.path(), &SimulationDeadline::new(2)).is_ok());
+    }
+
+    #[test]
+    fn include_tracking_reads_nested_files_relative_to_their_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("model files");
+        fs::create_dir(&home).unwrap();
+        let first = home.join("parent.inc");
+        let second = home.join("leaf.inc");
+        fs::write(&first, ".inc 'leaf.inc'\n").unwrap();
+        fs::write(&second, ".param gain=3\n").unwrap();
+        let shadow = dir.path().join("leaf.inc");
+        fs::write(&shadow, ".param gain=99\n").unwrap();
+        let deadline = SimulationDeadline::new(5);
+        let mut files = SpiceRunFiles::new(dir.path(), &deadline);
+        let deck = files.stage_deck(".INCLUDE \"model files/parent.inc\"\n", &dir.path().join("original.cir")).unwrap();
+        let rewritten = fs::read_to_string(deck).unwrap();
+        let (model, _) = external_spice_file(&rewritten).unwrap();
+        let copied_model = fs::read_to_string(model).unwrap();
+        let (leaf, _) = external_spice_file(&copied_model).unwrap();
+        assert_eq!(PathBuf::from(leaf), second);
+        let sources = &files.sources;
+        assert_eq!(sources.get(&first).and_then(Option::as_deref), Some(b".inc 'leaf.inc'\n".as_slice()));
+        assert_eq!(sources.get(&second).and_then(Option::as_deref), Some(b".param gain=3\n".as_slice()));
+        assert!(!sources.contains_key(&shadow));
+    }
+
+    #[test]
+    fn library_tracking_distinguishes_file_references_from_section_declarations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feedback models.lib");
+        let contents = b".lib feedback\n.param gain=3\n.endl feedback\n";
+        fs::write(&path, contents).unwrap();
+        let deadline = SimulationDeadline::new(5);
+        let mut files = SpiceRunFiles::new(dir.path(), &deadline);
+        let original = dir.path().join("original.cir");
+        let deck = files.stage_deck(".LIB 'feedback models.lib' feedback\n", &original).unwrap();
+        assert_eq!(deck, original);
+        let sources = &files.sources;
+        assert_eq!(sources.get(&path).and_then(Option::as_deref), Some(contents.as_slice()));
+        assert_eq!(sources.len(), 1);
+        assert_eq!(external_spice_file(".lib feedback ; a section declaration"), None);
+    }
+
+    #[test]
+    fn output_names_keep_dotted_analysis_names() {
+        assert_eq!(short_name("spice4qucs.ac.a.plot", ""), "ac.a");
+        assert_eq!(short_name("spice4qucs.dc.source.ngspice.dc.print", ""), "dc.source");
+        assert_eq!(short_name("spice4qucs.ac1._swp.plot", ""), "ac1._swp");
+        assert_eq!(
+            short_name("spice4qucs.noise.input._swp_swp.raw", "echo STEP > spice4qucs.noise.input.cir.res\n"),
+            "noise.input"
+        );
+        assert_eq!(
+            sweep_metadata_path(Path::new("."), "spice4qucs.ac.a._swp.plot", "echo STEP > spice4qucs.ac.a.cir.res\n"),
+            Some(Path::new(".").join("spice4qucs.ac.a.cir.res"))
+        );
+    }
+
+    #[test]
+    fn truncated_raw_outputs_are_rejected() {
+        let header = "Title: circuit\nPlotname: AC Analysis\nFlags: real\nNo. Variables: 2\nNo. Points: 2\nVariables:\n  0 frequency frequency\n  1 v(out) voltage\n";
+        let valid = format!("{header}Values:\n0 1000\n1\n1 2000\n2\n");
+        let plots = parse_raw(valid.as_bytes(), "ac1").unwrap();
+        assert_eq!(plots[0].vectors[1].re, vec![1.0, 2.0]);
+        let truncated = format!("{header}Values:\n0 1000\n1\n1 2000\n");
+        assert!(parse_raw(truncated.as_bytes(), "ac1").unwrap_err().contains("truncated"));
+        let invalid = format!("{header}Values:\n0 1000\n1\n1 2000\ninvalid\n");
+        assert!(parse_raw(invalid.as_bytes(), "ac1").unwrap_err().contains("invalid raw sample"));
+
+        let mut binary = format!("{header}Binary:\n").into_bytes();
+        for sample in [1000.0_f64, 1.0, 2000.0, 2.0] {
+            binary.extend(sample.to_le_bytes());
+        }
+        assert!(parse_raw(&binary, "ac1").is_ok());
+        binary.pop();
+        assert!(parse_raw(&binary, "ac1").unwrap_err().contains("truncated"));
+    }
+
+    #[test]
+    fn project_model_paths_are_bound_without_moving_other_operands() {
+        let dir = tempfile::tempdir().unwrap();
+        let include = dir.path().join("pair with spaces.inc");
+        let library = dir.path().join("feedback.lib");
+        fs::write(&include, "").unwrap();
+        fs::write(&library, "").unwrap();
+        let mut net = "  .include 'pair with spaces.inc'\n.lib feedback.lib section\n.include other.inc\n".to_string();
+        assert!(bind_project_spice_files(&mut net, dir.path()).unwrap());
+        let files: Vec<_> = net.lines().filter_map(external_spice_file).map(|(file, _)| Path::new(file)).collect();
+        assert_eq!(files, vec![include.as_path(), library.as_path(), Path::new("other.inc")]);
+        assert!(net.lines().nth(1).unwrap().ends_with(" section"));
+    }
+
+    #[test]
+    fn one_point_interpolation_only_returns_the_measured_point() {
+        assert_eq!(interp(&[1000.0], &[2.0], 1000.0), Some(2.0));
+        assert_eq!(interp(&[1000.0], &[2.0], 1e9), None);
+        assert_eq!(interp(&[1000.0, 3000.0], &[2.0, 4.0], 2000.0), Some(3.0));
+        assert_eq!(interp(&[1000.0, 3000.0], &[2.0], 2000.0), None);
     }
 }
 
@@ -377,7 +542,7 @@ fn si_unit(u: &str) -> String {
 
 const REAL_UNITS: [&str; 8] = ["frequency", "time", "decibel", "degree", "degrees", "radian", "radians", "hertz"];
 
-pub fn parse_raw(data: &[u8], name: &str) -> Vec<Plot> {
+fn parse_raw(data: &[u8], name: &str) -> Result<Vec<Plot>, String> {
     let mut plots = Vec::new();
     let mut pos = 0usize;
     let next_line = |pos: &mut usize| -> Option<String> {
@@ -398,13 +563,15 @@ pub fn parse_raw(data: &[u8], name: &str) -> Vec<Plot> {
                 continue;
             }
             if line.starts_with("Variables:") {
-                let nv: usize = hdr.iter().find(|h| h.0 == "No. Variables").and_then(|h| h.1.parse().ok()).unwrap_or(0);
+                let nv: usize = hdr.iter().find(|h| h.0 == "No. Variables").and_then(|h| h.1.parse().ok())
+                    .ok_or("missing or invalid raw variable count")?;
                 for _ in 0..nv {
-                    let vl = next_line(&mut pos).unwrap_or_default();
+                    let vl = next_line(&mut pos).ok_or("truncated raw variable list")?;
                     let parts: Vec<&str> = vl.split_whitespace().collect();
-                    if parts.len() >= 2 {
-                        vars.push((parts[1].to_string(), parts.get(2).map(|s| s.to_string()).unwrap_or_default()));
+                    if parts.len() < 2 || parts[0].parse::<usize>().is_err() {
+                        return Err("invalid raw variable list".into());
                     }
+                    vars.push((parts[1].to_string(), parts.get(2).map(|s| s.to_string()).unwrap_or_default()));
                 }
                 continue;
             }
@@ -416,25 +583,32 @@ pub fn parse_raw(data: &[u8], name: &str) -> Vec<Plot> {
                 hdr.push((k.trim().to_string(), v.trim().to_string()));
             }
         }
-        let Some(format) = format else { break };
+        let Some(format) = format else {
+            if !hdr.is_empty() || !vars.is_empty() {
+                return Err("truncated raw header: missing Values or Binary section".into());
+            }
+            break;
+        };
         let get = |k: &str| hdr.iter().find(|h| h.0 == k).map(|h| h.1.clone()).unwrap_or_default();
         let complex = get("Flags").to_ascii_lowercase().contains("complex");
-        let npts: usize = get("No. Points").parse().unwrap_or(0);
+        let npts: usize = get("No. Points").parse().map_err(|_| "missing or invalid raw point count")?;
         let nv = vars.len();
+        if npts == 0 || nv == 0 {
+            return Err("raw output contains no points or variables".into());
+        }
+        let width = if complex { 16 } else { 8 };
+        let units_per_point = if format == "bin" { nv.checked_mul(width) } else { nv.checked_add(1) };
+        let required = units_per_point.and_then(|units| units.checked_mul(npts))
+            .ok_or("raw output dimensions are too large")?;
+        let remaining = data.get(pos..).ok_or("truncated raw output data")?;
+        if required > remaining.len() {
+            return Err(format!("truncated raw {format} output for {npts} points"));
+        }
         let mut re = vec![vec![0.0f64; npts]; nv];
-        let mut im = vec![vec![0.0f64; npts]; nv];
+        let mut im = if complex { vec![vec![0.0f64; npts]; nv] } else { Vec::new() };
         if format == "bin" {
-            let width = if complex { 16 } else { 8 };
-            let need = npts * nv * width;
-            let end = (pos + need).min(data.len());
-            let buf = &data[pos..end];
-            let rd = |o: usize| -> f64 {
-                if o + 8 <= buf.len() {
-                    f64::from_le_bytes(buf[o..o + 8].try_into().unwrap())
-                } else {
-                    0.0
-                }
-            };
+            let buf = &remaining[..required];
+            let rd = |o: usize| f64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
             for i in 0..npts {
                 for j in 0..nv {
                     let o = (i * nv + j) * width;
@@ -444,37 +618,37 @@ pub fn parse_raw(data: &[u8], name: &str) -> Vec<Plot> {
                     }
                 }
             }
-            pos = end;
+            pos += required;
         } else {
-            // ascii: until next "Title:"/"Plotname:"
-            let rest = &data[pos..];
-            let text = String::from_utf8_lossy(rest);
-            let mut end = text.len();
-            for key in ["\nTitle:", "\nPlotname:"] {
-                if let Some(k) = text.find(key) {
+            // Stop before a possible following raw plot. Use byte positions
+            // because an appended plot may use binary rather than ASCII.
+            let mut end = remaining.len();
+            for key in [b"\nTitle:".as_slice(), b"\nPlotname:"] {
+                if let Some(k) = remaining.windows(key.len()).position(|window| window == key) {
                     end = end.min(k);
                 }
             }
-            let toks: Vec<&str> = text[..end].split_whitespace().collect();
-            let mut k = 0;
+            let text = std::str::from_utf8(&remaining[..end]).map_err(|_| "invalid ASCII raw output")?;
+            let mut tokens = text.split_whitespace();
+            let number = |value: &str| value.parse::<f64>().map_err(|_| format!("invalid raw sample '{value}'"));
             for i in 0..npts {
-                k += 1; // point index
+                let index = tokens.next().ok_or_else(|| format!("truncated raw ASCII output at point {i} of {npts}"))?;
+                index.parse::<usize>().map_err(|_| format!("invalid raw point index '{index}'"))?;
                 for j in 0..nv {
-                    if k >= toks.len() {
-                        break;
-                    }
-                    let s = toks[k];
-                    k += 1;
+                    let s = tokens.next().ok_or_else(|| format!("truncated raw ASCII output at point {i} of {npts}"))?;
                     if complex {
-                        let (a, b) = s.split_once(',').unwrap_or((s, "0"));
-                        re[j][i] = a.parse().unwrap_or(0.0);
-                        im[j][i] = b.parse().unwrap_or(0.0);
+                        let (a, b) = s.split_once(',').ok_or_else(|| format!("invalid complex raw sample '{s}'"))?;
+                        re[j][i] = number(a)?;
+                        im[j][i] = number(b)?;
                     } else {
-                        re[j][i] = s.parse().unwrap_or(0.0);
+                        re[j][i] = number(s)?;
                     }
                 }
             }
-            pos += text[..end].len() + 1;
+            if tokens.next().is_some() {
+                return Err("unexpected data after the declared raw points".into());
+            }
+            pos += end;
         }
         let title = get("Plotname");
         let mut vectors = Vec::new();
@@ -500,7 +674,7 @@ pub fn parse_raw(data: &[u8], name: &str) -> Vec<Plot> {
         }
         plots.push(Plot { name: name.into(), base: name.into(), kind: kind_from_title(&title).into(), title, vectors, sweep: None });
     }
-    plots
+    Ok(plots)
 }
 
 fn parse_print(text: &str, name: &str) -> Plot {
@@ -543,13 +717,34 @@ fn sweep_steps(text: &str) -> Vec<Value> {
     out
 }
 
-fn short_name(f: &str) -> String {
-    let parts: Vec<&str> = f.split('.').collect();
-    if parts.len() >= 3 && parts[0] == "spice4qucs" {
-        parts[1].to_string()
-    } else {
-        f.to_string()
+fn short_name(f: &str, netlist: &str) -> String {
+    let Some(name) = f.strip_prefix("spice4qucs.") else { return f.to_string() };
+    // A suffix is a Qucs-S sweep marker only if this netlist writes the
+    // corresponding metadata. It may also be part of a literal analysis name.
+    for suffix in [
+        ".ngspice.dc.print", ".ngspice.sens.dc.prn", ".sens.prn", ".plot", ".raw", ".print",
+    ] {
+        if let Some(analysis) = name.strip_suffix(suffix) {
+            if matches!(suffix, ".plot" | ".raw") {
+                let swept = analysis.strip_suffix("._swp_swp").or_else(|| analysis.strip_suffix("._swp"));
+                if let Some(base) = swept {
+                    let file = format!("spice4qucs.{base}.cir.res");
+                    if netlist.lines().any(|line| line.rsplit_once('>').is_some_and(|(_, path)| {
+                        path.trim().trim_matches(['"', '\'']) == file
+                    })) {
+                        return base.to_string();
+                    }
+                }
+            }
+            return analysis.to_string();
+        }
     }
+    name.split_once('.').map_or(f, |(analysis, _)| analysis).to_string()
+}
+
+fn sweep_metadata_path(workdir: &Path, output: &str, netlist: &str) -> Option<PathBuf> {
+    (!output.ends_with(".print"))
+        .then(|| workdir.join(format!("spice4qucs.{}.cir.res", short_name(output, netlist))))
 }
 
 fn output_files(net: &str) -> Vec<String> {
@@ -562,11 +757,13 @@ fn output_files(net: &str) -> Vec<String> {
                 files.push(f.to_string());
             }
         }
-        if lower.starts_with("print") {
-            if let Some((_, f)) = l.rsplit_once('>') {
-                let f = f.trim();
-                if !f.is_empty() {
-                    files.push(f.to_string());
+        if let Some((command, arguments)) = l.split_once(char::is_whitespace) {
+            if command.eq_ignore_ascii_case("print") {
+                if let Some((vectors, f)) = arguments.rsplit_once('>') {
+                    let f = f.trim();
+                    if !vectors.trim_end_matches('>').trim().is_empty() && !f.is_empty() {
+                        files.push(f.to_string());
+                    }
                 }
             }
         }
@@ -677,6 +874,42 @@ pub fn unsaved_copy_path(sch_path: &Path, kind: &str) -> Result<PathBuf, String>
     Ok(dir.join(format!("{stem}{UNSAVED_TAG}{kind}.sch")))
 }
 
+pub(crate) struct SimulationInput(PathBuf);
+
+impl SimulationInput {
+    pub(crate) fn new(path: &Path, kind: &str, contents: &[u8]) -> Result<Self, String> {
+        // Keep the snapshot beside its source so relative subcircuits and models resolve.
+        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let since_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let key = format!("{kind}-{}-{since_epoch}-{serial}", std::process::id());
+        let path = unsaved_copy_path(path, &key)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let input = Self(path);
+        let written = file.write_all(contents);
+        drop(file);
+        written.map_err(|e| format!("{}: {e}", input.path().display()))?;
+        Ok(input)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for SimulationInput {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.path());
+    }
+}
+
 /// `<dir>/<stem>_<suffix>` next to a schematic, plus the stem. A temporary unsaved copy
 /// uses the work directory of its original.
 pub fn work_dir(sch_path: &Path, suffix: &str) -> Result<(PathBuf, String), String> {
@@ -713,14 +946,16 @@ impl OperatingPoint {
 }
 
 pub fn operating_point(sch_path: &Path, timeout_s: u64) -> Result<OperatingPoint, String> {
+    let deadline = SimulationDeadline::new(timeout_s);
     let sch_path = canonical(sch_path)?;
     let (n, conn) = crate::spice::build_file(&sch_path, crate::spice::Mode::OperatingPoint)
-        .map_err(|m| format!("DC operating point needs the built-in netlister, which cannot translate: {}", m.join(", ")))?;
+        .map_err(|e| format!("cannot build the DC operating point netlist: {e}"))?;
     let (workdir, stem) = work_dir(&sch_path, "op")?;
-    std::fs::create_dir_all(&workdir).map_err(|e| e.to_string())?;
+    let _workspace_lock = lock_workspace(&workdir, &deadline)?;
     let net_path = workdir.join(format!("{stem}_op.cir"));
     std::fs::write(&net_path, &n.text).map_err(|e| e.to_string())?;
-    let r = run_netlist(&n.text, &workdir, &net_path, timeout_s)?;
+    let mut files = SpiceRunFiles::new(&workdir, &deadline);
+    let r = run_netlist_until(&n.text, &workdir, &net_path, &deadline, &mut files)?;
     if !r.ok {
         return Err(format!("ngspice operating point failed:\n{}", r.errors.join("\n")));
     }
@@ -740,9 +975,255 @@ pub fn operating_point(sch_path: &Path, timeout_s: u64) -> Result<OperatingPoint
 }
 
 pub fn simulate(sch_path: &Path, timeout_s: u64) -> Result<SimResult, String> {
+    simulate_impl(sch_path, timeout_s, false).map(|(result, _)| result)
+}
+
+pub(crate) type IncludeSources = BTreeMap<PathBuf, Option<Vec<u8>>>;
+
+pub(crate) fn simulate_tracking_includes(
+    sch_path: &Path,
+    timeout_s: u64,
+) -> Result<(SimResult, IncludeSources), String> {
+    simulate_impl(sch_path, timeout_s, true)
+}
+
+fn simulate_impl(
+    sch_path: &Path,
+    timeout_s: u64,
+    track_includes: bool,
+) -> Result<(SimResult, IncludeSources), String> {
+    let deadline = SimulationDeadline::new(timeout_s);
     let sch_path = canonical(sch_path)?;
     let (workdir, stem) = work_dir(&sch_path, "sim")?;
-    std::fs::create_dir_all(&workdir).map_err(|e| e.to_string())?;
+    let _workspace_lock = lock_workspace(&workdir, &deadline)?;
+    let net_path = workdir.join(format!("{stem}.cir"));
+    let net = netlist_with_deadline(&sch_path, &net_path, &netlister_pref(), Some(&deadline))?;
+    let mut files = SpiceRunFiles::new(&workdir, &deadline);
+    let result = run_netlist_until(&net, &workdir, &net_path, &deadline, &mut files)?;
+    let includes = if track_includes { files.sources } else { IncludeSources::new() };
+    Ok((result, includes))
+}
+
+fn external_spice_file(line: &str) -> Option<(&str, Range<usize>)> {
+    let (command, arguments) = line.trim_start().split_once(char::is_whitespace)?;
+    let arguments = arguments.trim_start();
+    let is_library = match command.to_ascii_lowercase().as_str() {
+        ".include" | ".inc" | ".incpslt" | ".inclt" => false,
+        ".lib" => true,
+        _ => return None,
+    };
+    let (filename, rest, len) = if let Some(quote @ ('"' | '\'')) = arguments.chars().next() {
+        let (filename, rest) = arguments[1..].split_once(quote)?;
+        (filename, rest, filename.len() + 2)
+    } else {
+        let (filename, rest) = arguments.split_once(char::is_whitespace).unwrap_or((arguments, ""));
+        (filename, rest, filename.len())
+    };
+    // ".lib section" is a section declaration inside a library.
+    if is_library {
+        let section = rest.trim_start();
+        if section.is_empty() || section.starts_with([';', '$']) || section.starts_with("//") {
+            return None;
+        }
+    }
+    let start = line.len() - arguments.len();
+    (!filename.is_empty()).then_some((filename, start..start + len))
+}
+
+fn quoted_spice_path(path: &Path) -> Result<String, String> {
+    let path = std::path::absolute(path).map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+    let text = path.to_str().ok_or_else(|| format!("SPICE path is not valid UTF-8: {}", path.display()))?
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    let quote = if !text.contains('"') { '"' } else if !text.contains('\'') { '\'' } else {
+        return Err(format!("cannot quote SPICE path {}", path.display()));
+    };
+    Ok(format!("{quote}{text}{quote}"))
+}
+
+/// Bind local model files before handing the deck to ngspice in a work folder.
+/// Relative paths supplied by the simulator or found on its search path keep
+/// their normal behavior when there is no matching project file.
+pub(crate) fn bind_project_spice_files(netlist: &mut String, dir: &Path) -> Result<bool, String> {
+    let mut replacements = Vec::new();
+    let mut offset = 0;
+    for line in netlist.split_inclusive('\n') {
+        if let Some((filename, operand)) = external_spice_file(line) {
+            let relative = Path::new(filename);
+            if relative.is_relative() && !filename.starts_with(['$', '~']) {
+                let candidate = dir.join(relative);
+                match fs::metadata(&candidate) {
+                    Ok(meta) if meta.is_file() => {
+                        replacements.push((offset + operand.start..offset + operand.end, quoted_spice_path(&candidate)?));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("cannot inspect SPICE path {}: {e}", candidate.display())),
+                }
+            }
+        }
+        offset += line.len();
+    }
+    let changed = !replacements.is_empty();
+    for (range, text) in replacements.into_iter().rev() {
+        netlist.replace_range(range, &text);
+    }
+    Ok(changed)
+}
+
+struct SpiceRunFiles<'a> {
+    workdir: &'a Path,
+    deadline: &'a SimulationDeadline,
+    input_dir: Option<PathBuf>,
+    copies: Option<tempfile::TempDir>,
+    sources: IncludeSources,
+    models: Vec<SpiceModel>,
+    model_indices: BTreeMap<(PathBuf, PathBuf), usize>,
+}
+
+struct SpiceModel {
+    path: PathBuf,
+    references: Vec<SpiceReference>,
+}
+
+struct SpiceReference {
+    operand: Range<usize>,
+    model: usize,
+    bind_local: bool,
+}
+
+impl<'a> SpiceRunFiles<'a> {
+    fn new(workdir: &'a Path, deadline: &'a SimulationDeadline) -> Self {
+        Self {
+            workdir, deadline, input_dir: std::env::var_os("NGSPICE_INPUT_DIR").map(PathBuf::from),
+            copies: None, sources: IncludeSources::new(), models: Vec::new(), model_indices: BTreeMap::new(),
+        }
+    }
+
+    fn resolve_reference(&mut self, filename: &str, dir: &Path) -> Result<Option<(PathBuf, bool)>, String> {
+        let literal = !filename.starts_with(['$', '~']);
+        let filename = if let Some(env_path) = filename.strip_prefix('$') {
+            let (variable, rest) = env_path.split_once(['/', '\\']).unwrap_or((env_path, ""));
+            std::env::var_os(variable).map(|value| PathBuf::from(value).join(rest))
+        } else if let Some(rest) = filename.strip_prefix("~/") {
+            std::env::home_dir().map(|home| home.join(rest))
+        } else {
+            Some(PathBuf::from(filename))
+        };
+        let Some(filename) = filename else { return Ok(None) };
+        let bases = if literal {
+            [Some(dir), Some(self.workdir), self.input_dir.as_deref()]
+        } else {
+            [Some(self.workdir), Some(dir), self.input_dir.as_deref()]
+        };
+        for base in bases.into_iter().flatten() {
+            let path = base.join(&filename);
+            if !self.sources.contains_key(&path) {
+                let bytes = crate::schematic::read_file(&path)?;
+                self.sources.insert(path.clone(), bytes);
+            }
+            if self.sources[&path].is_some() {
+                let bind_local = literal && filename.is_relative() && base == dir && dir != self.workdir;
+                return Ok(Some((path, bind_local)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn stage_deck(&mut self, net: &str, original: &Path) -> Result<PathBuf, String> {
+        let root = self.scan_references(net.as_bytes(), self.workdir)?;
+        let mut i = 0;
+        while i < self.models.len() {
+            let path = self.models[i].path.clone();
+            let parent = path.parent().unwrap_or(self.workdir);
+            let source = self.sources[&path].as_ref().unwrap().clone();
+            self.models[i].references = self.scan_references(&source, parent)?;
+            i += 1;
+        }
+
+        // A model needs a copy when it needs local binding or refers to a
+        // copied model. Propagate through reverse links, including library
+        // sections that reference other sections in the same file.
+        let mut parents = vec![Vec::new(); self.models.len()];
+        let mut needs_copy = vec![false; self.models.len()];
+        let mut pending = Vec::new();
+        for (i, model) in self.models.iter().enumerate() {
+            for reference in &model.references {
+                parents[reference.model].push(i);
+                if reference.bind_local && !needs_copy[i] {
+                    needs_copy[i] = true;
+                    pending.push(i);
+                }
+            }
+        }
+        while let Some(i) = pending.pop() {
+            for &parent in &parents[i] {
+                if !needs_copy[parent] {
+                    needs_copy[parent] = true;
+                    pending.push(parent);
+                }
+            }
+        }
+        if !root.iter().any(|r| r.bind_local || needs_copy[r.model]) {
+            return Ok(original.to_path_buf());
+        }
+        let dir = tempfile::tempdir_in(self.workdir)
+            .map_err(|e| format!("cannot create temporary SPICE model directory: {e}"))?;
+        let paths: Vec<_> = self.models.iter().enumerate().map(|(i, model)| {
+            if needs_copy[i] { dir.path().join(format!("model-{i}.inc")) } else { model.path.clone() }
+        }).collect();
+        for (i, model) in self.models.iter().enumerate().filter(|(i, _)| needs_copy[*i]) {
+            self.deadline.remaining("preparing SPICE model copies")?;
+            let source = self.sources[&model.path].as_ref().unwrap();
+            Self::write_copy(&paths[i], source, &model.references, &paths)?;
+        }
+        let deck = dir.path().join("netlist.cir");
+        Self::write_copy(&deck, net.as_bytes(), &root, &paths)?;
+        self.copies = Some(dir);
+        Ok(deck)
+    }
+
+    fn scan_references(&mut self, bytes: &[u8], dir: &Path) -> Result<Vec<SpiceReference>, String> {
+        self.deadline.remaining("resolving SPICE model files")?;
+        let mut references = Vec::new();
+        let mut offset = 0;
+        for line in bytes.split_inclusive(|&b| b == b'\n') {
+            if let Some((filename, operand)) = std::str::from_utf8(line).ok().and_then(external_spice_file) {
+                if let Some((path, bind_local)) = self.resolve_reference(filename, dir)? {
+                    let parent = path.parent().unwrap_or(self.workdir);
+                    let key = (canonical(&path)?, canonical(parent)?);
+                    let model = *self.model_indices.entry(key).or_insert_with(|| {
+                        let i = self.models.len();
+                        self.models.push(SpiceModel { path, references: Vec::new() });
+                        i
+                    });
+                    references.push(SpiceReference {
+                        operand: offset + operand.start..offset + operand.end,
+                        model,
+                        bind_local,
+                    });
+                }
+            }
+            offset += line.len();
+        }
+        Ok(references)
+    }
+
+    fn write_copy(path: &Path, bytes: &[u8], references: &[SpiceReference], paths: &[PathBuf]) -> Result<(), String> {
+        let mut result = Vec::with_capacity(bytes.len());
+        let mut cursor = 0;
+        for r in references {
+            let replacement = quoted_spice_path(&paths[r.model])?;
+            result.extend_from_slice(&bytes[cursor..r.operand.start]);
+            result.extend_from_slice(replacement.as_bytes());
+            cursor = r.operand.end;
+        }
+        result.extend_from_slice(&bytes[cursor..]);
+        fs::write(path, result).map_err(|e| format!("cannot write SPICE run input {}: {e}", path.display()))
+    }
+}
+
+fn lock_workspace(workdir: &Path, deadline: &SimulationDeadline) -> Result<fs::File, String> {
+    fs::create_dir_all(workdir).map_err(|e| format!("cannot create {}: {e}", workdir.display()))?;
     // GUI snapshots and the CLI/MCP share the project's simulation outputs. Hold
     // the workspace lock until all output files have been read into the result.
     let workspace_lock = std::fs::OpenOptions::new()
@@ -752,21 +1233,42 @@ pub fn simulate(sch_path: &Path, timeout_s: u64) -> Result<SimResult, String> {
         .truncate(false)
         .open(workdir.join(".qucs-rs.lock"))
         .map_err(|e| format!("cannot open simulation workspace lock: {e}"))?;
-    workspace_lock.lock().map_err(|e| format!("cannot lock simulation workspace: {e}"))?;
-    let net_path = workdir.join(format!("{stem}.cir"));
-    let net = netlist(&sch_path, &net_path)?;
-    run_netlist(&net, &workdir, &net_path, timeout_s)
+    loop {
+        let remaining = deadline.remaining("waiting for the simulation workspace lock")?;
+        match workspace_lock.try_lock() {
+            Ok(()) => return Ok(workspace_lock),
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(remaining.min(Duration::from_millis(20))),
+            Err(fs::TryLockError::Error(e)) => return Err(format!("cannot lock simulation workspace: {e}")),
+        }
+    }
 }
 
 /// Run an ngspice netlist (already written to `net_path` inside `workdir`).
 pub fn run_netlist(net: &str, workdir: &Path, net_path: &Path, timeout_s: u64) -> Result<SimResult, String> {
+    let deadline = SimulationDeadline::new(timeout_s);
+    let mut files = SpiceRunFiles::new(workdir, &deadline);
+    run_netlist_until(net, workdir, net_path, &deadline, &mut files)
+}
+
+fn run_netlist_until(
+    net: &str,
+    workdir: &Path,
+    net_path: &Path,
+    deadline: &SimulationDeadline,
+    files: &mut SpiceRunFiles<'_>,
+) -> Result<SimResult, String> {
+    deadline.remaining("preparing ngspice")?;
     let workdir = workdir.to_path_buf();
     let net_path = net_path.to_path_buf();
     let expected = simulation_outputs(net)?;
-    for f in &expected {
-        if let Err(e) = fs::remove_file(workdir.join(f)) {
+    let deck = files.stage_deck(net, &net_path)?;
+    let deck = deck.strip_prefix(&workdir).unwrap_or(&deck);
+    for path in expected.iter().flat_map(|f| {
+        std::iter::once(workdir.join(f)).chain(sweep_metadata_path(&workdir, f, net))
+    }) {
+        if let Err(e) = fs::remove_file(&path) {
             if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(format!("cannot remove previous simulation output '{f}': {e}"));
+                return Err(format!("cannot remove previous simulation output '{}': {e}", path.display()));
             }
         }
     }
@@ -777,16 +1279,17 @@ pub fn run_netlist(net: &str, workdir: &Path, net_path: &Path, timeout_s: u64) -
         .map_err(|e| format!("cannot create ngspice log: {e}"))?;
     let stdout = capture.reopen().map_err(|e| format!("cannot open ngspice log: {e}"))?;
     let stderr = stdout.try_clone().map_err(|e| format!("cannot redirect ngspice diagnostics: {e}"))?;
+    let timeout = deadline.remaining("preparing ngspice")?;
     let t0 = Instant::now();
     let mut child = cmd(&ng)
         .arg("-b")
-        .arg(net_path.file_name().ok_or("netlist path has no file name")?)
+        .arg(deck)
         .current_dir(&workdir)
         .stdout(stdout)
         .stderr(stderr)
         .spawn()
         .map_err(|e| format!("cannot run ngspice: {e}"))?;
-    let failure = match wait_for_process(&mut child, "ngspice", Duration::from_secs(timeout_s)) {
+    let failure = match wait_for_process(&mut child, "ngspice", timeout) {
         Ok(status) if status.success() => None,
         Ok(status) => Some(format!("ngspice exited unsuccessfully ({status})")),
         Err(error) => Some(error),
@@ -833,7 +1336,7 @@ pub fn run_netlist(net: &str, workdir: &Path, net_path: &Path, timeout_s: u64) -
             ok = false;
             continue;
         };
-        let base = short_name(f);
+        let base = short_name(f, net);
         let count_before = plots.len();
         if f.ends_with(".print") {
             let plot = parse_print(&String::from_utf8_lossy(&data), &base);
@@ -841,9 +1344,22 @@ pub fn run_netlist(net: &str, workdir: &Path, net_path: &Path, timeout_s: u64) -
                 plots.push(plot);
             }
         } else {
-            let mut sub = parse_raw(&data, &base);
-            let res = workdir.join(format!("spice4qucs.{base}.cir.res"));
-            let steps = if sub.len() > 1 { std::fs::read_to_string(&res).map(|t| sweep_steps(&t)).unwrap_or_default() } else { vec![] };
+            let mut sub = match parse_raw(&data, &base) {
+                Ok(plots) => plots,
+                Err(error) => {
+                    errors.push(format!("invalid simulation output '{f}': {error}"));
+                    ok = false;
+                    continue;
+                }
+            };
+            let steps = if sub.len() > 1 {
+                sweep_metadata_path(&workdir, f, net)
+                    .and_then(|path| fs::read_to_string(path).ok())
+                    .map(|text| sweep_steps(&text))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let n = sub.len();
             for (k, pl) in sub.iter_mut().enumerate() {
                 pl.base = base.clone();
@@ -865,8 +1381,11 @@ pub fn run_netlist(net: &str, workdir: &Path, net_path: &Path, timeout_s: u64) -
 
 /// Linear interpolation of vector `v` against scale `s` at x.
 pub fn interp(s: &[f64], v: &[f64], x: f64) -> Option<f64> {
-    if s.len() < 2 || s.len() != v.len() {
-        return v.first().copied();
+    if s.is_empty() || s.len() != v.len() {
+        return None;
+    }
+    if s.len() == 1 {
+        return (x.is_finite() && (s[0] - x).abs() <= 1e-12 * x.abs().max(1e-300)).then_some(v[0]);
     }
     for i in 0..s.len() - 1 {
         let (a, b) = (s[i], s[i + 1]);

@@ -27,6 +27,21 @@ pub struct Netlist {
     pub node_names: Vec<String>,
 }
 
+#[derive(Debug)]
+pub enum BuildError {
+    Unsupported(Vec<String>),
+    Invalid(String),
+}
+
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(parts) => write!(f, "the built-in netlister cannot translate: {}", parts.join(", ")),
+            Self::Invalid(error) => f.write_str(error),
+        }
+    }
+}
+
 pub const OP_OUTPUT: &str = "spice4qucs.op.ngspice.dc.print";
 
 /// Analysis types the built-in netlister translates.
@@ -54,13 +69,14 @@ pub fn normalize_value(v: &str) -> String {
     if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
         return s;
     }
-    let digit = s.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+    let number = s.trim_start_matches(['+', '-']);
+    let digit = number.starts_with(|ch: char| ch.is_ascii_digit())
+        || number.strip_prefix('.').is_some_and(|n| n.starts_with(|ch: char| ch.is_ascii_digit()));
     // same order as the regular expressions in Qucs-S
     let unit = ["Ohm", "F", "H", "V", "A", "Hz", "S", "s"].into_iter().find(|u| digit && s.len() > u.len() && s.ends_with(u));
-    let signed_digit = s.trim_start_matches(['+', '-']).chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
     let out = if let Some(u) = unit {
         s[..s.len() - u.len()].replace('M', "Meg")
-    } else if signed_digit && s.ends_with("dBm") {
+    } else if digit && s.ends_with("dBm") {
         s[..s.len() - 3].to_string()
     } else if s.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) {
         format!("{{{s}}}")
@@ -122,11 +138,44 @@ fn prop_at(c: &Component, i: usize) -> String {
 
 /// `check_refdes`: prefix the SPICE letter unless the name already starts with it.
 fn refdes(name: &str, letter: &str) -> String {
-    if name.len() >= letter.len() && name[..letter.len()].eq_ignore_ascii_case(letter) {
+    if name.get(..letter.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(letter)) {
         name.to_string()
     } else {
         format!("{letter}{name}")
     }
+}
+
+/// The primary ngspice element name emitted for a supported component.
+pub(crate) fn component_refdes(typ: &str, name: &str) -> Option<String> {
+    let letter = match typ {
+        "R" | "C" | "L" => typ,
+        "Vdc" | "Vac" | "Vpulse" | "Vrect" | "S4Q_V" => "V",
+        "Idc" | "Iac" | "Ipulse" | "Irect" | "S4Q_I" => "I",
+        "Diode" => "D",
+        "_BJT" => "Q",
+        "_MOSFET" => "M",
+        "JFET" => "J",
+        "VCVS" => "E",
+        "VCCS" => "G",
+        "CCVS" => "H",
+        "CCCS" => "F",
+        "S4Q_Ieqndef" | "src_eqndef" => "B",
+        "OpAmp" => return Some(format!("B_{name}")),
+        "IProbe" => return Some(format!("V{name}")),
+        "VProbe" => return Some(format!("E{name}")),
+        "Sub" => return Some(format!("X{name}")),
+        _ => return None,
+    };
+    Some(refdes(name, letter))
+}
+
+fn register_device(ids: &mut HashMap<String, String>, id: &str, name: &str) -> Result<(), BuildError> {
+    if let Some(previous) = ids.insert(id.to_ascii_lowercase(), name.to_string()) {
+        return Err(BuildError::Invalid(format!(
+            "duplicate SPICE element '{id}' from components '{previous}' and '{name}'"
+        )));
+    }
+    Ok(())
 }
 
 /// `key=value ` for every property not in `skip`, renaming per `rename`.
@@ -155,7 +204,8 @@ struct Ctx<'a> {
 }
 
 /// Netlist the components of one schematic level. `nodes[pin]` gives a pin's node.
-fn components(sch: &Schematic, conn: &Connectivity, node: &dyn Fn(usize, usize) -> String, cx: &mut Ctx, out: &mut String) {
+fn components(sch: &Schematic, node: &dyn Fn(usize, usize) -> String, cx: &mut Ctx, out: &mut String) -> Result<(), BuildError> {
+    let mut ids = HashMap::new();
     for (ci, c) in sch.components.iter().enumerate() {
         if !is_active(c) {
             if c.active & 3 == 2 {
@@ -169,10 +219,15 @@ fn components(sch: &Schematic, conn: &Connectivity, node: &dyn Fn(usize, usize) 
         }
         let n = |k: usize| node(ci, k);
         let name = c.name.as_str();
+        let device = component_refdes(t, name);
+        if let Some(id) = &device {
+            register_device(&mut ids, id, name)?;
+        }
+        let device = device.as_deref().unwrap_or_default();
         let v0 = || normalize_value(&prop_at(c, 0));
         match t {
             "R" => {
-                let mut s = format!("{} {} {}  {}", refdes(name, "R"), n(0), n(1), v0());
+                let mut s = format!("{} {} {}  {}", device, n(0), n(1), v0());
                 let tc1 = prop(c, "Tc1");
                 let tc2 = prop(c, "Tc2");
                 if !tc1.is_empty() {
@@ -184,7 +239,7 @@ fn components(sch: &Schematic, conn: &Connectivity, node: &dyn Fn(usize, usize) 
                 let _ = writeln!(out, "{s} ");
             }
             "C" | "L" => {
-                let mut s = format!("{} {} {}  {} ", refdes(name, t), n(0), n(1), v0());
+                let mut s = format!("{} {} {}  {} ", device, n(0), n(1), v0());
                 let ic: String = prop_at(c, 1).chars().filter(|c| *c != ' ').collect::<String>().to_uppercase();
                 if !ic.is_empty() {
                     let _ = write!(s, " IC={ic}");
@@ -192,13 +247,13 @@ fn components(sch: &Schematic, conn: &Connectivity, node: &dyn Fn(usize, usize) 
                 let _ = writeln!(out, "{s}");
             }
             "Vdc" => {
-                let _ = writeln!(out, "{} {} {} DC {}", refdes(name, "V"), n(0), n(1), v0());
+                let _ = writeln!(out, "{} {} {} DC {}", device, n(0), n(1), v0());
             }
             "Idc" => {
-                let _ = writeln!(out, "{} {} {} DC {}", refdes(name, "I"), n(1), n(0), v0());
+                let _ = writeln!(out, "{} {} {} DC {}", device, n(1), n(0), v0());
             }
             "Vac" | "Iac" => {
-                let (letter, a, b, off) = if t == "Vac" { ("V", n(0), n(1), "VO") } else { ("I", n(1), n(0), "IO") };
+                let (a, b, off) = if t == "Vac" { (n(0), n(1), "VO") } else { (n(1), n(0), "IO") };
                 let amp = v0();
                 let freq = normalize_value(&prop_at(c, 1));
                 let nz = |s: String| if s.is_empty() { "0".to_string() } else { s };
@@ -206,17 +261,17 @@ fn components(sch: &Schematic, conn: &Connectivity, node: &dyn Fn(usize, usize) 
                 let theta = nz(prop_at(c, 3).replace(' ', ""));
                 let o = normalize_value(&prop(c, off));
                 let td = normalize_value(&prop(c, "TD"));
-                let _ = writeln!(out, "{} {} {} DC {o} SIN({o} {amp} {freq} {td} {theta} {phase}) AC {amp} ACPHASE {phase}", refdes(name, letter), a, b);
+                let _ = writeln!(out, "{} {} {} DC {o} SIN({o} {amp} {freq} {td} {theta} {phase}) AC {amp} ACPHASE {phase}", device, a, b);
             }
             "Vpulse" | "Ipulse" => {
-                let (letter, a, b) = if t == "Vpulse" { ("V", n(0), n(1)) } else { ("I", n(1), n(0)) };
+                let (a, b) = if t == "Vpulse" { (n(0), n(1)) } else { (n(1), n(0)) };
                 let lo = v0();
                 let hi = normalize_value(&prop_at(c, 1));
                 let tr = normalize_value(&prop_at(c, 4));
                 let tf = normalize_value(&prop_at(c, 5));
                 let t1 = normalize_value(&prop(c, "T1"));
                 let t2 = normalize_value(&prop(c, "T2"));
-                let _ = writeln!(out, "{} {a} {b} DC 0 PULSE({lo} {hi} {t1} {tr} {tf} {{({t2})-({t1})-({tr})-({tf})}}) AC 0", refdes(name, letter));
+                let _ = writeln!(out, "{} {a} {b} DC 0 PULSE({lo} {hi} {t1} {tr} {tf} {{({t2})-({t1})-({tr})-({tf})}}) AC 0", device);
             }
             "Vrect" => {
                 let u = v0();
@@ -226,7 +281,7 @@ fn components(sch: &Schematic, conn: &Connectivity, node: &dyn Fn(usize, usize) 
                 let u0 = normalize_value(&prop(c, "U0"));
                 let th = normalize_value(&prop(c, "TH"));
                 let tl = normalize_value(&prop(c, "TL"));
-                let _ = writeln!(out, "{} {} {} DC 0 PULSE( {u0} {u} {td} {tr} {tf} {th} {{({th})+({tl})+({tr})+({tf})}} )  AC 0", refdes(name, "V"), n(0), n(1));
+                let _ = writeln!(out, "{} {} {} DC 0 PULSE( {u0} {u} {td} {tr} {tf} {th} {{({th})+({tl})+({tr})+({tf})}} )  AC 0", device, n(0), n(1));
             }
             "Irect" => {
                 let u = v0();
@@ -235,12 +290,12 @@ fn components(sch: &Schematic, conn: &Connectivity, node: &dyn Fn(usize, usize) 
                 let tf = normalize_value(&prop_at(c, 4));
                 let th = num(&prop_at(c, 1));
                 let per = num(&prop_at(c, 2)) + th + num(&prop_at(c, 3)) + num(&prop_at(c, 4));
-                let _ = writeln!(out, "{} {} {} DC 0 PULSE( 0  -{u} {td} {tr} {tf} {} {})  AC 0", refdes(name, "I"), n(0), n(1), gnum(th), gnum(per));
+                let _ = writeln!(out, "{} {} {} DC 0 PULSE( 0  -{u} {td} {tr} {tf} {} {})  AC 0", device, n(0), n(1), gnum(th), gnum(per));
             }
             "Diode" => {
                 let skip = ["Cp", "Isr", "Nr", "Ffe", "Temp", "Area", "Symbol", "UseGlobTemp", "LibName", "CompName"];
                 let par = param_list(c, &skip, &[("Tbv", "Tcv")], true);
-                let mut s = format!("{} {} {}", refdes(name, "D"), n(1), n(0));
+                let mut s = format!("{} {} {}", device, n(1), n(0));
                 if prop(c, "UseGlobTemp") == "yes" {
                     let _ = writeln!(s, " DMOD_{name} AREA={}", prop(c, "Area"));
                 } else {
@@ -252,7 +307,7 @@ fn components(sch: &Schematic, conn: &Connectivity, node: &dyn Fn(usize, usize) 
             "_BJT" => {
                 let skip = ["Type", "Area", "Temp", "Ffe", "Kb", "Ab", "Fb", "UseGlobTemp", "LibName", "CompName"];
                 let par = param_list(c, &skip, &[], false);
-                let mut s = format!("{} {} {} {}", refdes(name, "Q"), n(1), n(0), n(2));
+                let mut s = format!("{} {} {} {}", device, n(1), n(0), n(2));
                 if prop(c, "UseGlobTemp") == "yes" {
                     let _ = writeln!(s, " QMOD_{name} AREA={}", prop(c, "Area"));
                 } else {
@@ -271,7 +326,7 @@ fn components(sch: &Schematic, conn: &Connectivity, node: &dyn Fn(usize, usize) 
                 let par = param_list(c, &skip, &[], false);
                 let typ = prop(c, "Type").chars().next().map(|ch| ch.to_ascii_uppercase()).unwrap_or('N');
                 let g = |p: &str| normalize_value(&prop(c, p));
-                let mut s = format!("{} {} {} {} {}", refdes(name, "M"), n(1), n(0), n(2), n(2));
+                let mut s = format!("{} {} {} {} {}", device, n(1), n(0), n(2), n(2));
                 let _ = write!(s, " MMOD_{name} L={} W={} Ad={} As={} Pd={} Ps={}", g("L"), g("W"), g("Ad"), g("As"), g("Pd"), g("Ps"));
                 if prop(c, "UseGlobTemp") == "yes" {
                     s.push('\n');
@@ -285,7 +340,7 @@ fn components(sch: &Schematic, conn: &Connectivity, node: &dyn Fn(usize, usize) 
                 let skip = ["Type", "Area", "Temp", "Ffe", "N", "Isr", "Nr", "M", "Xti", "Betatce", "UseGlobTemp", "LibName", "CompName"];
                 let par = param_list(c, &skip, &[("Vt0tc", "Tcv")], false);
                 let typ = prop(c, "Type").chars().next().map(|ch| ch.to_ascii_uppercase()).unwrap_or('N');
-                let mut s = format!("{} {} {} {}", refdes(name, "J"), n(1), n(0), n(2));
+                let mut s = format!("{} {} {} {}", device, n(1), n(0), n(2));
                 if prop(c, "UseGlobTemp") == "yes" {
                     let _ = writeln!(s, " JMOD_{name} {}", prop(c, "Area"));
                 } else {
@@ -299,27 +354,28 @@ fn components(sch: &Schematic, conn: &Connectivity, node: &dyn Fn(usize, usize) 
                 let g = v0();
                 let vm = normalize_value(&prop_at(c, 1));
                 let x = format!("{g}*V({ip},{im})");
-                let _ = writeln!(out, "B_{name} {o} 0 V = {x}*u({vm}-{x})*u({x}-(-{vm}))+{vm}*u({x}-{vm})+(-{vm})*u((-{vm})-{x})");
+                let _ = writeln!(out, "{device} {o} 0 V = {x}*u({vm}-{x})*u({x}-(-{vm}))+{vm}*u({x}-{vm})+(-{vm})*u((-{vm})-{x})");
             }
             "VCVS" | "VCCS" => {
-                let letter = if t == "VCVS" { "E" } else { "G" };
                 let val = if t == "VCVS" { prop_at(c, 0) } else { v0() };
-                let _ = writeln!(out, "{} {} {} {} {} {val}", refdes(name, letter), n(1), n(2), n(0), n(3));
+                let _ = writeln!(out, "{} {} {} {} {} {val}", device, n(1), n(2), n(0), n(3));
             }
             "CCVS" | "CCCS" => {
-                let letter = if t == "CCVS" { "H" } else { "F" };
-                let _ = writeln!(out, "{} {} {}  V{name} {}", refdes(name, letter), n(1), n(2), v0());
+                register_device(&mut ids, &format!("V{name}"), name)?;
+                let _ = writeln!(out, "{} {} {}  V{name} {}", device, n(1), n(2), v0());
                 let _ = writeln!(out, "V{name} {} {} DC 0", n(0), n(3));
             }
             "IProbe" => {
-                let _ = writeln!(out, "V{name} {} {} DC 0", n(0), n(1));
+                let _ = writeln!(out, "{device} {} {} DC 0", n(0), n(1));
             }
             "VProbe" => {
-                let _ = writeln!(out, "E{name} {name} 0 {} {} 1.0\nR{name}{name} {name} 0 1E8\nR{name}{} {} {} 1E8", n(0), n(1), n(0), n(0), n(1));
+                register_device(&mut ids, &format!("R{name}{name}"), name)?;
+                register_device(&mut ids, &format!("R{name}{}", n(0)), name)?;
+                let _ = writeln!(out, "{device} {name} 0 {} {} 1.0\nR{name}{name} {name} 0 1E8\nR{name}{} {} {} 1E8", n(0), n(1), n(0), n(0), n(1));
             }
             "S4Q_Ieqndef" | "src_eqndef" => {
                 let var = if t == "S4Q_Ieqndef" { "I" } else { "V" };
-                let mut s = format!("{} {}  {} ", refdes(name, "B"), n(0), n(1));
+                let mut s = format!("{} {}  {} ", device, n(0), n(1));
                 let _ = write!(s, " {var} = {} ", prop_at(c, 0));
                 for k in 1..5 {
                     let l = prop_at(c, k);
@@ -330,8 +386,7 @@ fn components(sch: &Schematic, conn: &Connectivity, node: &dyn Fn(usize, usize) 
                 let _ = writeln!(out, "{s}");
             }
             "S4Q_V" | "S4Q_I" => {
-                let letter = if t == "S4Q_V" { "V" } else { "I" };
-                let mut s = format!("{} {}  {} ", refdes(name, letter), n(0), n(1));
+                let mut s = format!("{} {}  {} ", device, n(0), n(1));
                 for k in 0..5 {
                     let l = prop_at(c, k);
                     if !l.is_empty() {
@@ -345,27 +400,94 @@ fn components(sch: &Schematic, conn: &Connectivity, node: &dyn Fn(usize, usize) 
             }
             "Sub" => match subcircuit(c, cx) {
                 Ok((sub_name, npins)) => {
-                    let mut s = format!("X{name}");
+                    let mut s = device.to_string();
                     for k in 0..npins {
                         let _ = write!(s, " {}", n(k));
                     }
                     let _ = writeln!(out, "{s} {sub_name}");
                 }
-                Err(e) => {
-                    cx.unsupported.insert(e);
-                }
+                Err(BuildError::Unsupported(parts)) => cx.unsupported.extend(parts),
+                Err(error) => return Err(error),
             },
             _ => {
                 cx.unsupported.insert(t.to_string());
             }
         }
     }
-    let _ = conn;
+    if let Some(dir) = cx.dir {
+        crate::sim::bind_project_spice_files(out, dir).map_err(BuildError::Invalid)?;
+    }
+    Ok(())
 }
 
 /// SPICE node name for every net.
-fn node_names(conn: &Connectivity) -> Vec<String> {
-    conn.nets.iter().map(|n| if n.name.eq_ignore_ascii_case("gnd") { "0".to_string() } else { n.name.split_whitespace().collect::<Vec<_>>().join("_") }).collect()
+fn node_names(sch: &Schematic, conn: &Connectivity) -> Result<Vec<String>, BuildError> {
+    let mut used = HashMap::new();
+    let names = conn.nets.iter().map(|net| {
+        let name = if net.name.eq_ignore_ascii_case("gnd") {
+            "0".to_string()
+        } else {
+            net.name.split_whitespace().collect::<Vec<_>>().join("_")
+        };
+        if let Some(previous) = used.insert(name.to_ascii_lowercase(), net.name.as_str()) {
+            return Err(BuildError::Invalid(format!(
+                "nets '{previous}' and '{}' both produce SPICE node '{name}'; rename one of the net labels",
+                net.name
+            )));
+        }
+        Ok(name)
+    }).collect::<Result<_, _>>()?;
+    for probe in sch.components.iter().filter(|c| c.typ == "VProbe" && is_active(c)) {
+        let key = probe.name.to_ascii_lowercase();
+        if key == "0" || key == "gnd" {
+            return Err(BuildError::Invalid(format!(
+                "voltage probe '{}' uses a reserved SPICE ground node; rename the probe",
+                probe.name
+            )));
+        }
+        if let Some(net) = used.get(&key) {
+            return Err(BuildError::Invalid(format!(
+                "voltage probe '{}' and net '{net}' share a SPICE node; rename the probe or the net label",
+                probe.name
+            )));
+        }
+    }
+    Ok(names)
+}
+
+/// Qucs-S passes through ambiguous labels too. Check the same schematic and
+/// subcircuit net names before delegating the ngspice export to it.
+pub(crate) fn validate_file_node_names(path: &Path) -> Result<(), String> {
+    let bytes = crate::schematic::read_file(path)?
+        .ok_or_else(|| format!("schematic not found: {}", path.display()))?;
+    let Ok(sch) = Schematic::parse(&String::from_utf8_lossy(&bytes)) else {
+        // Let Qucs-S diagnose or load a format the built-in parser cannot read.
+        return Ok(());
+    };
+    let validate = |path: &Path, sch: &Schematic| {
+        let conn = Connectivity::build(sch, path.parent());
+        node_names(sch, &conn).map(|_| ()).map_err(|error| format!("{}: {error}", path.display()))
+    };
+    validate(path, &sch)?;
+    for (file, bytes) in crate::hier::subcircuit_sources(path, &bytes)? {
+        if let Some(bytes) = bytes {
+            if let Ok(sub) = Schematic::parse(&String::from_utf8_lossy(&bytes)) {
+                validate(&file, &sub)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_parameters(sch: &Schematic, out: &mut String) {
+    for c in sch.components.iter().filter(|c| c.typ == "SpicePar" && is_active(c)) {
+        for p in &c.props {
+            let value = p.value.trim();
+            if !value.is_empty() {
+                let _ = writeln!(out, ".PARAM {value}");
+            }
+        }
+    }
 }
 
 fn resolve(file: &str, dir: Option<&Path>) -> PathBuf {
@@ -378,7 +500,7 @@ fn resolve(file: &str, dir: Option<&Path>) -> PathBuf {
 }
 
 /// Define (once) the `.SUBCKT` of a `Sub` component; returns its name and pin count.
-fn subcircuit(c: &Component, cx: &mut Ctx) -> Result<(String, usize), String> {
+fn subcircuit(c: &Component, cx: &mut Ctx) -> Result<(String, usize), BuildError> {
     let file = c.props.first().map(|p| p.value.clone()).unwrap_or_default();
     let path = resolve(&file, cx.dir);
     if let Some((_, n, text)) = cx.subckts.iter().find(|s| s.0 == path) {
@@ -386,12 +508,13 @@ fn subcircuit(c: &Component, cx: &mut Ctx) -> Result<(String, usize), String> {
         return Ok((n.clone(), pins));
     }
     if cx.depth > 8 {
-        return Err(format!("{} (subcircuits nested too deep)", c.name));
+        return Err(BuildError::Unsupported(vec![format!("{} (subcircuits nested too deep)", c.name)]));
     }
-    let sub = Schematic::load(&path).map_err(|e| format!("{} ({e})", c.name))?;
+    let sub = Schematic::load(&path)
+        .map_err(|e| BuildError::Unsupported(vec![format!("{} ({e})", c.name)]))?;
     let sdir = path.parent().map(|d| d.to_path_buf());
     let conn = Connectivity::build(&sub, sdir.as_deref());
-    let names = node_names(&conn);
+    let names = node_names(&sub, &conn)?;
     // ports ordered by their number
     let mut ports: Vec<(i64, usize)> = sub
         .components
@@ -404,31 +527,41 @@ fn subcircuit(c: &Component, cx: &mut Ctx) -> Result<(String, usize), String> {
     let pin_net = |ci: usize, k: usize| conn.pins.iter().find(|p| p.comp == ci && p.pin == k).map(|p| p.net);
     let port_nodes: Vec<String> = ports.iter().map(|&(_, ci)| pin_net(ci, 0).map(|n| names[n].clone()).unwrap_or_else(|| "0".into())).collect();
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "sub".into());
-    let sub_name = format!("Sub_{}", stem.replace(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_', "_"));
+    let base = format!("Sub_{}", stem.replace(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_', "_"));
     let mut body = String::new();
     cx.depth += 1;
     {
         let sd = sdir.clone();
         let mut inner = Ctx { dir: sd.as_deref(), depth: cx.depth, subckts: std::mem::take(&mut cx.subckts), unsupported: std::mem::take(&mut cx.unsupported) };
         let node = |ci: usize, k: usize| pin_net(ci, k).map(|n| names[n].clone()).unwrap_or_else(|| format!("_nc_{ci}_{k}"));
-        components(&sub, &conn, &node, &mut inner, &mut body);
+        components(&sub, &node, &mut inner, &mut body)?;
         cx.subckts = inner.subckts;
         cx.unsupported = inner.unsupported;
     }
     cx.depth -= 1;
-    let text = format!(".SUBCKT {sub_name} {}\n{body}.ENDS\n", port_nodes.join(" "));
+    // ngspice resolves subcircuit names case-insensitively across the netlist.
+    // Allocate after the nested definitions have claimed their names.
+    let mut sub_name = base.clone();
+    let mut suffix = 2;
+    while cx.subckts.iter().any(|(_, used, _)| used.eq_ignore_ascii_case(&sub_name)) {
+        sub_name = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    let mut text = format!(".SUBCKT {sub_name} {}\n", port_nodes.join(" "));
+    write_parameters(&sub, &mut text);
+    let _ = writeln!(text, "{body}.ENDS");
     cx.subckts.push((path, sub_name.clone(), text));
     Ok((sub_name, ports.len()))
 }
 
 /// Build the netlist; `Err` lists what the built-in netlister cannot translate.
-pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Path>, mode: Mode) -> Result<Netlist, Vec<String>> {
-    let names = node_names(conn);
+pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Path>, mode: Mode) -> Result<Netlist, BuildError> {
+    let names = node_names(sch, conn)?;
     let mut cx = Ctx { dir, depth: 0, subckts: Vec::new(), unsupported: BTreeSet::new() };
     let mut comps = String::new();
     let pin_node: HashMap<(usize, usize), usize> = conn.pins.iter().map(|p| ((p.comp, p.pin), p.net)).collect();
     let node = |ci: usize, k: usize| pin_node.get(&(ci, k)).map(|&n| names[n].clone()).unwrap_or_else(|| format!("_nc_{ci}_{k}"));
-    components(sch, conn, &node, &mut cx, &mut comps);
+    components(sch, &node, &mut cx, &mut comps)?;
 
     fn active_of<'s>(sch: &'s Schematic, t: &'s str) -> impl Iterator<Item = &'s Component> + 's {
         sch.components.iter().filter(move |c| c.typ == t && is_active(c))
@@ -456,19 +589,13 @@ pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Pat
         cx.unsupported.insert("Eqn (Qucs equations)".into());
     }
     if !cx.unsupported.is_empty() {
-        return Err(cx.unsupported.into_iter().collect());
+        return Err(BuildError::Unsupported(cx.unsupported.into_iter().collect()));
     }
 
     let mut s = String::new();
     let _ = writeln!(s, "* qucs-s-rs {}  {title}", env!("CARGO_PKG_VERSION"));
     s.push_str(".func limexp(x) {x<80.0?exp(x):exp(80)*(x-80)}\n.func step(x) {u(x)}\n.func stp(x)  {u(x)}\n");
-    for c in active("SpicePar") {
-        for p in &c.props {
-            if !p.value.trim().is_empty() {
-                let _ = writeln!(s, ".PARAM {}", p.value.trim());
-            }
-        }
-    }
+    write_parameters(sch, &mut s);
     for (_, _, text) in &cx.subckts {
         s.push_str(text);
     }
@@ -555,8 +682,8 @@ pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Pat
 }
 
 /// Netlist a schematic file with the built-in netlister.
-pub fn build_file(sch_path: &Path, mode: Mode) -> Result<(Netlist, Connectivity), Vec<String>> {
-    let sch = Schematic::load(sch_path).map_err(|e| vec![e])?;
+pub fn build_file(sch_path: &Path, mode: Mode) -> Result<(Netlist, Connectivity), BuildError> {
+    let sch = Schematic::load(sch_path).map_err(|e| BuildError::Unsupported(vec![e]))?;
     let dir = sch_path.parent();
     let conn = Connectivity::build(&sch, dir);
     let title = sch_path.display().to_string().replace('\\', "/");
@@ -567,6 +694,93 @@ pub fn build_file(sch_path: &Path, mode: Mode) -> Result<(Netlist, Connectivity)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_values_keep_their_si_prefix() {
+        assert_eq!(normalize_value("1 MV"), "1MEG");
+        assert_eq!(normalize_value("-1 MV"), "-1MEG");
+        assert_eq!(normalize_value("+1 MV"), "+1MEG");
+        assert_eq!(normalize_value("-.5 MHz"), "-.5MEG");
+        assert_eq!(normalize_value("-20 dBm"), "-20");
+    }
+
+    #[test]
+    fn voltage_probe_cannot_reuse_a_circuit_node() {
+        let mut sch = Schematic::new_empty("probe");
+        sch.components.push(crate::library::new_component("VProbe", "Meter", 0, 0).unwrap());
+        let mut wire = crate::schematic::Wire::new(0, 100, 100, 100);
+        wire.label = "meter".into();
+        sch.wires.push(wire);
+        let conn = Connectivity::build(&sch, None);
+        let Err(BuildError::Invalid(error)) = build(&sch, &conn, "probe", None, Mode::OperatingPoint) else {
+            panic!("expected voltage probe collision");
+        };
+        assert!(error.contains("voltage probe 'Meter' and net 'meter'"));
+    }
+
+    #[test]
+    fn distinct_nets_cannot_share_a_spice_node_name() {
+        for (left, right) in [("OUT", "out"), ("supply rail", "supply_rail")] {
+            let mut sch = Schematic::new_empty("nets");
+            for (x, label) in [(0, left), (100, right)] {
+                let mut wire = crate::schematic::Wire::new(x, 0, x + 50, 0);
+                wire.label = label.into();
+                sch.wires.push(wire);
+            }
+            let conn = Connectivity::build(&sch, None);
+            assert_eq!(conn.nets.len(), 2);
+            let Err(BuildError::Invalid(error)) = node_names(&sch, &conn) else {
+                panic!("expected node name collision");
+            };
+            assert!(error.contains(left) && error.contains(right), "{error}");
+        }
+    }
+
+    #[test]
+    fn generated_node_names_skip_user_labels() {
+        let mut sch = Schematic::new_empty("nets");
+        sch.wires.push(crate::schematic::Wire::new(0, 0, 50, 0));
+        let mut labelled = crate::schematic::Wire::new(100, 0, 150, 0);
+        labelled.label = "_NET1".into();
+        sch.wires.push(labelled);
+        let conn = Connectivity::build(&sch, None);
+        assert_eq!(node_names(&sch, &conn).unwrap(), vec!["_net2", "_NET1"]);
+    }
+
+    #[test]
+    fn refdes_preserves_unicode_and_rejects_colliding_legacy_names() {
+        assert_eq!(component_refdes("R", "抵抗").as_deref(), Some("R抵抗"));
+        for duplicate in ["r1", "1"] {
+            let mut sch = Schematic::new_empty("names");
+            for name in ["R1", duplicate] {
+                sch.components.push(crate::library::new_component("R", name, 0, 0).unwrap());
+            }
+            let conn = Connectivity::build(&sch, None);
+            let Err(BuildError::Invalid(message)) = build(&sch, &conn, "names", None, Mode::Simulations) else {
+                panic!("expected duplicate SPICE name for {duplicate}");
+            };
+            assert!(message.contains("duplicate SPICE element"));
+        }
+    }
+
+    #[test]
+    fn subcircuits_with_colliding_file_stems_receive_distinct_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut parent = Schematic::new_empty("parent");
+        for (i, file) in ["a/cell.sch", "b/CELL.sch", "a/cell.sch"].iter().enumerate() {
+            let path = dir.path().join(file);
+            Schematic::new_empty("cell").save(&path).unwrap();
+            let mut c = crate::library::new_component("Sub", &format!("S{i}"), 0, 0).unwrap();
+            c.props[0].value = file.to_string();
+            parent.components.push(c);
+        }
+        let conn = Connectivity::build(&parent, Some(dir.path()));
+        let net = build(&parent, &conn, "parent", Some(dir.path()), Mode::Simulations).unwrap();
+        assert_eq!(net.text.lines().filter(|line| line.starts_with(".SUBCKT")).count(), 2);
+        assert!(net.text.lines().any(|line| line == "XS0 Sub_cell"));
+        assert!(net.text.lines().any(|line| line == "XS1 Sub_CELL_2"));
+        assert!(net.text.lines().any(|line| line == "XS2 Sub_cell"));
+    }
 
     #[test]
     fn values_like_qucs_s() {
@@ -656,7 +870,9 @@ mod tests {
         sch.components.push(crate::library::new_component("Eqn", "Eqn1", 0, 0).unwrap());
         sch.components.push(crate::library::new_component(".HB", "HB1", 0, 100).unwrap());
         let conn = Connectivity::build(&sch, None);
-        let e = build(&sch, &conn, "t", None, Mode::Simulations).err().unwrap();
+        let Err(BuildError::Unsupported(e)) = build(&sch, &conn, "t", None, Mode::Simulations) else {
+            panic!("expected unsupported components and analyses");
+        };
         assert!(e.iter().any(|x| x.contains("Eqn")), "{e:?}");
         assert!(e.iter().any(|x| x.contains(".HB")), "{e:?}");
     }

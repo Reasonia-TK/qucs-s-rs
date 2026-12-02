@@ -36,6 +36,26 @@ fn dir_index(d: (i32, i32)) -> Option<usize> {
     DIRS.iter().position(|&x| x == d)
 }
 
+fn grid_ceil(value: i32) -> i32 {
+    value.div_euclid(G) + i32::from(value.rem_euclid(G) != 0)
+}
+
+/// Grid points strictly inside a wire, even when its ends are off the grid.
+pub(crate) fn wire_grid_interior(wire: &Wire) -> impl Iterator<Item = (i32, i32)> {
+    let horizontal = wire.is_horizontal();
+    let (min, max, fixed) = if horizontal {
+        (wire.x1.min(wire.x2), wire.x1.max(wire.x2), wire.y1)
+    } else {
+        (wire.y1.min(wire.y2), wire.y1.max(wire.y2), wire.x1)
+    };
+    let cells = if (horizontal || wire.is_vertical()) && fixed % G == 0 {
+        (min.div_euclid(G) + 1)..grid_ceil(max)
+    } else {
+        0..0
+    };
+    cells.map(move |cell| if horizontal { (cell * G, fixed) } else { (fixed, cell * G) })
+}
+
 pub struct Grid {
     pub gx0: i32,
     pub gy0: i32,
@@ -200,20 +220,17 @@ impl Grid {
         if w.is_point() {
             return;
         }
-        let on_grid = w.x1 % G == 0 && w.y1 % G == 0 && w.x2 % G == 0 && w.y2 % G == 0;
-        if !on_grid {
-            return;
-        }
-        let (gx1, gy1, gx2, gy2) = (w.x1 / G, w.y1 / G, w.x2 / G, w.y2 / G);
-        if w.is_horizontal() {
-            let (a, b) = (gx1.min(gx2), gx1.max(gx2));
+        if w.is_horizontal() && w.y1 % G == 0 {
+            let gy1 = w.y1 / G;
+            let (a, b) = (w.x1.min(w.x2).div_euclid(G), grid_ceil(w.x1.max(w.x2)));
             for gx in a..b {
                 if self.inside(gx, gy1) {
                     let i = self.idx(gx, gy1);
                     self.hedge[i] = net;
                 }
             }
-            for gx in a + 1..b {
+            for (x, _) in wire_grid_interior(w) {
+                let gx = x / G;
                 if self.inside(gx, gy1) {
                     let i = self.idx(gx, gy1);
                     self.hthru[i] = net;
@@ -228,15 +245,17 @@ impl Grid {
                     }
                 }
             }
-        } else if w.is_vertical() {
-            let (a, b) = (gy1.min(gy2), gy1.max(gy2));
+        } else if w.is_vertical() && w.x1 % G == 0 {
+            let gx1 = w.x1 / G;
+            let (a, b) = (w.y1.min(w.y2).div_euclid(G), grid_ceil(w.y1.max(w.y2)));
             for gy in a..b {
                 if self.inside(gx1, gy) {
                     let i = self.idx(gx1, gy);
                     self.vedge[i] = net;
                 }
             }
-            for gy in a + 1..b {
+            for (_, y) in wire_grid_interior(w) {
+                let gy = y / G;
                 if self.inside(gx1, gy) {
                     let i = self.idx(gx1, gy);
                     self.vthru[i] = net;

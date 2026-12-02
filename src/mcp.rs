@@ -2,12 +2,14 @@
 
 use crate::check;
 use crate::doc::{apply_props, Doc, ExternalChange};
+use crate::hier::subcircuit_sources;
 use crate::library::{self, lib};
 use crate::render::{build_scene, fit_view, scene_svg, svg_to_png, Decor, Overlay};
-use crate::schematic::Schematic;
-use crate::sim::{self, SimResult};
+use crate::schematic::{read_file, Schematic};
+use crate::sim::{self, SimResult, SimulationInput};
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -22,8 +24,41 @@ Large designs: create_subcircuit moves parts into their own file (open_subcircui
 
 pub struct Server {
     doc: Option<Doc>,
-    sim: Option<SimResult>,
+    sim: Option<SavedSimulation>,
     snap_counter: usize,
+}
+
+struct SavedSimulation {
+    source_path: PathBuf,
+    source_bytes: Vec<u8>,
+    dependencies: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    includes: sim::IncludeSources,
+    result: SimResult,
+}
+
+impl SavedSimulation {
+    fn check_sources(&self) -> Result<(), String> {
+        if read_file(&self.source_path)?.as_deref() != Some(self.source_bytes.as_slice()) {
+            return Err("the schematic changed since the last simulation (run_simulation again)".into());
+        }
+        for (path, before) in &self.dependencies {
+            if &read_file(path)? != before {
+                return Err(format!(
+                    "subcircuit {} changed since the last simulation (run_simulation again)",
+                    path.display()
+                ));
+            }
+        }
+        for (path, before) in &self.includes {
+            if &read_file(path)? != before {
+                return Err(format!(
+                    "SPICE input {} changed since the last simulation (run_simulation again)",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
@@ -196,6 +231,25 @@ impl Server {
         Ok(())
     }
 
+    fn saved_schematic_path(&mut self) -> Result<PathBuf, String> {
+        if self.doc.as_ref().is_some_and(|doc| doc.dirty) {
+            self.commit()?;
+        }
+        self.doc()?.path.clone().ok_or_else(|| "save the schematic first".into())
+    }
+
+    fn simulation_result(&self) -> Result<&SimResult, String> {
+        let run = self.sim.as_ref().ok_or("no results yet (run_simulation)")?;
+        let matches = self.doc.as_ref().is_some_and(|doc| {
+            !doc.dirty && doc.path.as_ref() == Some(&run.source_path)
+        });
+        if !matches {
+            return Err("the schematic changed since the last simulation (run_simulation again)".into());
+        }
+        run.check_sources()?;
+        Ok(&run.result)
+    }
+
     fn resolve_path(p: &str) -> PathBuf {
         let mut pb = PathBuf::from(p);
         if pb.extension().is_none() {
@@ -300,100 +354,103 @@ impl Server {
             }
             "add_components" => {
                 let items = a.get("components").and_then(|v| v.as_array()).cloned().ok_or("components required")?;
-                let mut added = Vec::new();
-                let d = self.doc()?;
-                d.checkpoint();
-                for it in &items {
-                    let typ = s(it, "type").ok_or("each component needs a type")?;
-                    let mut props = it.get("props").and_then(|p| p.as_object()).cloned().unwrap_or_default();
-                    if typ == "Lib" {
-                        for (k, key) in [("lib", "Lib"), ("comp", "Comp")] {
-                            if let Some(v) = s(it, k) {
-                                props.insert(key.into(), json!(v));
+                let info = self.doc()?.try_edit(|d| {
+                    let mut added = Vec::new();
+                    for it in &items {
+                        let typ = s(it, "type").ok_or("each component needs a type")?;
+                        let mut props = it.get("props").and_then(|p| p.as_object()).cloned().unwrap_or_default();
+                        if typ == "Lib" {
+                            for (k, key) in [("lib", "Lib"), ("comp", "Comp")] {
+                                if let Some(v) = s(it, k) {
+                                    props.insert(key.into(), json!(v));
+                                }
                             }
                         }
+                        let (mut x, mut y) = (i(it, "x").unwrap_or(0), i(it, "y").unwrap_or(0));
+                        let name = d.add_component(typ, s(it, "name"), x, y, i(it, "rotate"), b(it, "mirror"), &props)?;
+                        let index = d.sch.components.len() - 1;
+                        if let Some(al) = it.get("align") {
+                            let conn = d.conn();
+                            let pin = s(al, "pin").ok_or("align.pin required")?;
+                            let to = s(al, "to").ok_or("align.to required")?;
+                            let own = conn.find_pin(&format!("{name}.{pin}")).ok_or_else(|| format!("{name} has no pin '{pin}'"))?.clone();
+                            let tgt = d.resolve_terminal(&conn, to)?;
+                            x += tgt.x + i(al, "dx").unwrap_or(0) - own.x;
+                            y += tgt.y + i(al, "dy").unwrap_or(0) - own.y;
+                            let c = d.sch.component_mut(&name).unwrap();
+                            c.x = crate::doc::snap(x);
+                            c.y = crate::doc::snap(y);
+                        }
+                        d.connect_placed_component(index);
+                        added.push(name);
                     }
-                    let (mut x, mut y) = (i(it, "x").unwrap_or(0), i(it, "y").unwrap_or(0));
-                    let name = d.add_component(typ, s(it, "name"), x, y, i(it, "rotate"), b(it, "mirror"), &props)?;
-                    let index = d.sch.components.len() - 1;
-                    if let Some(al) = it.get("align") {
-                        let conn = d.conn();
-                        let pin = s(al, "pin").ok_or("align.pin required")?;
-                        let to = s(al, "to").ok_or("align.to required")?;
-                        let own = conn.find_pin(&format!("{name}.{pin}")).ok_or_else(|| format!("{name} has no pin '{pin}'"))?.clone();
-                        let tgt = d.resolve_terminal(&conn, to)?;
-                        x += tgt.x + i(al, "dx").unwrap_or(0) - own.x;
-                        y += tgt.y + i(al, "dy").unwrap_or(0) - own.y;
-                        let c = d.sch.component_mut(&name).unwrap();
-                        c.x = crate::doc::snap(x);
-                        c.y = crate::doc::snap(y);
-                    }
-                    d.connect_placed_component(index);
-                    added.push(name);
-                }
-                let conn = self.doc()?.conn();
-                let d = self.doc()?;
-                let info: Vec<Value> = added
-                    .iter()
-                    .map(|n| {
-                        let ci = d.sch.component_index(n).unwrap();
-                        let c = &d.sch.components[ci];
-                        json!({"name": n, "type": c.typ, "x": c.x, "y": c.y, "rotate": c.rotate, "body": conn.placed[ci].bbox.map(|v| v.round()),
-                               "pins": conn.pins.iter().filter(|p| p.comp == ci).map(|p| json!({"pin": p.label, "x": p.x, "y": p.y, "dir": [p.dir.0, p.dir.1]})).collect::<Vec<_>>()})
-                    })
-                    .collect();
-                let overlaps: Vec<String> = check::check(&d.sch, &conn).issues.iter().filter(|i| i.kind == "component_overlap").map(|i| i.message.clone()).collect();
+                    let conn = d.conn();
+                    let info: Vec<Value> = added
+                        .iter()
+                        .map(|n| {
+                            let ci = d.sch.component_index(n).unwrap();
+                            let c = &d.sch.components[ci];
+                            json!({"name": n, "type": c.typ, "x": c.x, "y": c.y, "rotate": c.rotate, "body": conn.placed[ci].bbox.map(|v| v.round()),
+                                   "pins": conn.pins.iter().filter(|p| p.comp == ci).map(|p| json!({"pin": p.label, "x": p.x, "y": p.y, "dir": [p.dir.0, p.dir.1]})).collect::<Vec<_>>()})
+                        })
+                        .collect();
+                    let overlaps: Vec<String> = check::check(&d.sch, &conn).issues.iter().filter(|i| i.kind == "component_overlap").map(|i| i.message.clone()).collect();
+                    Ok(json!({"added": info, "overlaps": overlaps}))
+                })?;
                 self.commit()?;
-                Ok(vec![text(&json!({"added": info, "overlaps": overlaps}))])
+                Ok(vec![text(&info)])
             }
             "update_component" => {
                 let n = s(a, "name").ok_or("name required")?.to_string();
-                let d = self.doc()?;
-                d.checkpoint();
-                let ci = d.sch.component_index(&n).ok_or_else(|| format!("no component '{n}'"))?;
-                if let Some(p) = a.get("props").and_then(|v| v.as_object()) {
-                    apply_props(&mut d.sch.components[ci], p)?;
-                }
-                let c = &mut d.sch.components[ci];
-                if let Some(r) = i(a, "rotate") {
-                    c.rotate = r.rem_euclid(4);
-                }
-                if let Some(m) = b(a, "mirror") {
-                    c.mirror = m as i32;
-                }
-                if b(a, "mirror_y").unwrap_or(false) {
-                    crate::edit::mirror_y(c);
-                }
-                if let Some(x) = i(a, "x") {
-                    c.x = crate::doc::snap(x);
-                }
-                if let Some(y) = i(a, "y") {
-                    c.y = crate::doc::snap(y);
-                }
-                if let Some(act) = i(a, "active") {
-                    c.active = (c.active & !3) | (act & 3);
-                }
-                if let Some(nn) = s(a, "new_name") {
-                    c.name = nn.to_string();
-                }
-                if let Some(lo) = a.get("label_offset").and_then(|v| v.as_array()) {
-                    if lo.len() == 2 {
-                        c.tx = lo[0].as_i64().unwrap_or(0) as i32;
-                        c.ty = lo[1].as_i64().unwrap_or(0) as i32;
+                let info = self.doc()?.try_edit(|d| {
+                    let ci = d.sch.component_index(&n).ok_or_else(|| format!("no component '{n}'"))?;
+                    if let Some(new_name) = s(a, "new_name") {
+                        d.validate_component_name(&d.sch.components[ci].typ, new_name, Some(ci))?;
                     }
-                } else if a.get("rotate").is_some() || a.get("mirror").is_some() {
-                    d.default_label_pos(ci);
-                }
-                let conn = d.conn();
-                let pins: Vec<Value> = conn.pins.iter().filter(|p| p.comp == ci).map(|p| json!({"pin": p.label, "x": p.x, "y": p.y, "net": conn.nets[p.net].name})).collect();
-                let c = d.sch.components[ci].serialize();
+                    if let Some(p) = a.get("props").and_then(|v| v.as_object()) {
+                        apply_props(&mut d.sch.components[ci], p)?;
+                    }
+                    let c = &mut d.sch.components[ci];
+                    if let Some(r) = i(a, "rotate") {
+                        c.rotate = r.rem_euclid(4);
+                    }
+                    if let Some(m) = b(a, "mirror") {
+                        c.mirror = m as i32;
+                    }
+                    if b(a, "mirror_y").unwrap_or(false) {
+                        crate::edit::mirror_y(c);
+                    }
+                    if let Some(x) = i(a, "x") {
+                        c.x = crate::doc::snap(x);
+                    }
+                    if let Some(y) = i(a, "y") {
+                        c.y = crate::doc::snap(y);
+                    }
+                    if let Some(act) = i(a, "active") {
+                        c.active = (c.active & !3) | (act & 3);
+                    }
+                    if let Some(nn) = s(a, "new_name") {
+                        c.name = nn.to_string();
+                    }
+                    if let Some(lo) = a.get("label_offset").and_then(|v| v.as_array()) {
+                        if lo.len() == 2 {
+                            c.tx = lo[0].as_i64().unwrap_or(0) as i32;
+                            c.ty = lo[1].as_i64().unwrap_or(0) as i32;
+                        }
+                    } else if a.get("rotate").is_some() || a.get("mirror").is_some() {
+                        d.default_label_pos(ci);
+                    }
+                    let conn = d.conn();
+                    let pins: Vec<Value> = conn.pins.iter().filter(|p| p.comp == ci).map(|p| json!({"pin": p.label, "x": p.x, "y": p.y, "net": conn.nets[p.net].name})).collect();
+                    let c = d.sch.components[ci].serialize();
+                    Ok(json!({"component": c, "pins": pins}))
+                })?;
                 self.commit()?;
-                Ok(vec![text(&json!({"component": c, "pins": pins}))])
+                Ok(vec![text(&info)])
             }
             "move_components" => {
                 let moves = a.get("moves").and_then(|v| v.as_array()).cloned().ok_or("moves required")?;
                 let d = self.doc()?;
-                d.checkpoint();
                 let mut mv = Vec::new();
                 for m in &moves {
                     let n = s(m, "name").ok_or("move needs name")?;
@@ -402,8 +459,10 @@ impl Server {
                     let y = i(m, "y").unwrap_or(c.y) + i(m, "dy").unwrap_or(0);
                     mv.push((n.to_string(), x, y));
                 }
-                let r = d.move_components(&mv, b(a, "reroute").unwrap_or(true))?;
-                self.commit()?;
+                let r = d.try_edit(|d| d.move_components(&mv, b(a, "reroute").unwrap_or(true)))?;
+                if r["moved"].as_u64() != Some(0) {
+                    self.commit()?;
+                }
                 Ok(vec![text(&r)])
             }
             "duplicate_components" => {
@@ -424,9 +483,10 @@ impl Server {
                 let d = self.doc()?;
                 let idx: Result<Vec<usize>, String> = names.iter().map(|n| d.sch.component_index(n).ok_or_else(|| format!("no component '{n}'"))).collect();
                 let moves = crate::edit::align(d, &idx?, &mode)?;
-                d.checkpoint();
-                let r = d.move_components(&moves, true)?;
-                self.commit()?;
+                let r = d.try_edit(|d| d.move_components(&moves, true))?;
+                if r["moved"].as_u64() != Some(0) {
+                    self.commit()?;
+                }
                 Ok(vec![text(&json!({"moves": moves.iter().map(|m| json!({"name": m.0, "x": m.1, "y": m.2})).collect::<Vec<_>>(), "rerouted": r}))])
             }
             "add_painting" => {
@@ -490,23 +550,40 @@ impl Server {
             }
             "delete_components" => {
                 let names = strs(a, "names");
-                let d = self.doc()?;
-                d.checkpoint();
-                let removed = d.delete_components(&names)?;
-                let mut dropped = 0;
-                if b(a, "delete_dangling_wires").unwrap_or(true) {
-                    let conn = d.conn();
-                    let dead: std::collections::HashSet<usize> = conn.islands.iter().filter(|isl| isl.pins.is_empty() && isl.labels.is_empty()).flat_map(|isl| isl.wires.clone()).collect();
-                    dropped = dead.len();
-                    let mut k = 0;
-                    d.sch.wires.retain(|_| {
-                        let keep = !dead.contains(&k);
-                        k += 1;
-                        keep
-                    });
-                }
+                let result = self.doc()?.try_edit(|d| {
+                    let mut affected = HashSet::new();
+                    if b(a, "delete_dangling_wires").unwrap_or(true) {
+                        let conn = d.conn();
+                        let selected: HashSet<_> = names.iter()
+                            .filter_map(|name| d.sch.component_index(name))
+                            .collect();
+                        for island in conn.islands.iter().filter(|island| {
+                            island.pins.iter().any(|&pin| selected.contains(&conn.pins[pin].comp))
+                        }) {
+                            affected.extend(island.wires.iter().copied());
+                        }
+                    }
+                    let removed = d.delete_components(&names)?;
+                    let mut dropped = 0;
+                    if !affected.is_empty() {
+                        let conn = d.conn();
+                        let dead: HashSet<usize> = conn.islands.iter()
+                            .filter(|island| island.pins.is_empty() && island.labels.is_empty())
+                            .flat_map(|island| island.wires.iter().copied())
+                            .filter(|wire| affected.contains(wire))
+                            .collect();
+                        dropped = dead.len();
+                        let mut k = 0;
+                        d.sch.wires.retain(|_| {
+                            let keep = !dead.contains(&k);
+                            k += 1;
+                            keep
+                        });
+                    }
+                    Ok(json!({"deleted": removed, "wires_removed": dropped}))
+                })?;
                 self.commit()?;
-                Ok(vec![text(&json!({"deleted": removed, "wires_removed": dropped}))])
+                Ok(vec![text(&result)])
             }
             "connect" => {
                 let nets: Vec<Vec<String>> = a
@@ -517,33 +594,34 @@ impl Server {
                     .map(|n| n.as_array().map(|x| x.iter().filter_map(|t| t.as_str().map(|s| s.to_string())).collect()).unwrap_or_default())
                     .collect();
                 let labels = strs(a, "labels");
-                let d = self.doc()?;
-                d.checkpoint();
-                let flipped = if b(a, "flip_passives").unwrap_or(true) { d.optimize_flips(&nets) } else { vec![] };
-                // short nets first: they have the fewest alternatives
-                let conn = d.conn();
-                let mut order: Vec<usize> = (0..nets.len()).collect();
-                let hp = |n: &Vec<String>| -> i32 {
-                    let pts: Vec<(i32, i32)> = n.iter().filter_map(|t| d.resolve_terminal(&conn, t).ok()).map(|t| (t.x, t.y)).collect();
-                    if pts.is_empty() {
-                        return 0;
+                let result = self.doc()?.try_edit(|d| {
+                    let flipped = if b(a, "flip_passives").unwrap_or(true) { d.optimize_flips(&nets) } else { vec![] };
+                    // short nets first: they have the fewest alternatives
+                    let conn = d.conn();
+                    let mut order: Vec<usize> = (0..nets.len()).collect();
+                    let hp = |n: &Vec<String>| -> i32 {
+                        let pts: Vec<(i32, i32)> = n.iter().filter_map(|t| d.resolve_terminal(&conn, t).ok()).map(|t| (t.x, t.y)).collect();
+                        if pts.is_empty() {
+                            return 0;
+                        }
+                        let (x0, x1) = (pts.iter().map(|p| p.0).min().unwrap(), pts.iter().map(|p| p.0).max().unwrap());
+                        let (y0, y1) = (pts.iter().map(|p| p.1).min().unwrap(), pts.iter().map(|p| p.1).max().unwrap());
+                        x1 - x0 + y1 - y0
+                    };
+                    order.sort_by_key(|&k| hp(&nets[k]));
+                    let mut out = vec![Value::Null; nets.len()];
+                    for k in order {
+                        let l = labels.get(k).filter(|l| !l.is_empty()).map(|s| s.as_str());
+                        out[k] = d.connect(&nets[k], l)?;
                     }
-                    let (x0, x1) = (pts.iter().map(|p| p.0).min().unwrap(), pts.iter().map(|p| p.0).max().unwrap());
-                    let (y0, y1) = (pts.iter().map(|p| p.1).min().unwrap(), pts.iter().map(|p| p.1).max().unwrap());
-                    x1 - x0 + y1 - y0
-                };
-                order.sort_by_key(|&k| hp(&nets[k]));
-                let mut out = vec![Value::Null; nets.len()];
-                for k in order {
-                    let l = labels.get(k).filter(|l| !l.is_empty()).map(|s| s.as_str());
-                    out[k] = d.connect(&nets[k], l)?;
-                }
-                let gain = if b(a, "improve").unwrap_or(true) && nets.len() > 1 { d.improve_routes(2) } else { 0 };
-                let relabeled = d.fix_label_collisions();
-                let conn = d.conn();
-                let rep = check::check(&d.sch, &conn);
+                    let gain = if b(a, "improve").unwrap_or(true) && nets.len() > 1 { d.improve_routes(2) } else { 0 };
+                    let relabeled = d.fix_label_collisions();
+                    let conn = d.conn();
+                    let rep = check::check(&d.sch, &conn);
+                    Ok(json!({"results": out, "flipped_for_shorter_wires": flipped, "improvement": gain, "labels_moved": relabeled, "metrics": rep.metrics}))
+                })?;
                 self.commit()?;
-                Ok(vec![text(&json!({"results": out, "flipped_for_shorter_wires": flipped, "improvement": gain, "labels_moved": relabeled, "metrics": rep.metrics}))])
+                Ok(vec![text(&result)])
             }
             "add_wire" => {
                 let pts: Vec<(i32, i32)> = a
@@ -592,16 +670,14 @@ impl Server {
             }
             "reroute" => {
                 let d = self.doc()?;
-                d.checkpoint();
-                let r = d.reroute(&strs(a, "nets"))?;
+                let r = d.try_edit(|d| d.reroute(&strs(a, "nets")))?;
                 let rep = check::check(&d.sch, &d.conn());
                 self.commit()?;
                 Ok(vec![text(&json!({"result": r, "metrics": rep.metrics}))])
             }
             "tidy" => {
                 let d = self.doc()?;
-                d.checkpoint();
-                let r = d.tidy(b(a, "relabel").unwrap_or(true), b(a, "reroute").unwrap_or(false))?;
+                let r = d.try_edit(|d| d.tidy(b(a, "relabel").unwrap_or(true), b(a, "reroute").unwrap_or(false)))?;
                 let rep = check::check(&d.sch, &d.conn());
                 self.commit()?;
                 Ok(vec![text(&json!({"result": r, "metrics": rep.metrics}))])
@@ -640,10 +716,7 @@ impl Server {
                 Ok(vec![text(&json!({"name": n, "component": c}))])
             }
             "run_monte_carlo" => {
-                if self.doc.as_ref().is_some_and(|doc| doc.dirty) {
-                    self.commit()?;
-                }
-                let p = self.doc()?.path.clone().ok_or("save the schematic first")?;
+                let p = self.saved_schematic_path()?;
                 let spec = crate::montecarlo::spec_from_json(a);
                 let res = crate::montecarlo::run(&p, &spec)?;
                 let mut out = vec![text(&res.summary)];
@@ -664,13 +737,12 @@ impl Server {
                 Ok(out)
             }
             "get_netlist" => {
-                self.commit()?;
-                let p = self.doc()?.path.clone().ok_or("save the schematic first")?;
+                let p = self.saved_schematic_path()?;
                 let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "netlist".into());
                 let out = std::env::temp_dir().join("qucs-s-rs").join(format!("{stem}.cir"));
                 let net = match s(a, "netlister") {
                     Some("qucs-s" | "qucs") => sim::netlist_qucs_s(&p, &out)?,
-                    Some("builtin") => crate::spice::build_file(&p, crate::spice::Mode::Simulations).map(|(n, _)| n.text).map_err(|m| format!("the built-in netlister cannot translate: {}", m.join(", ")))?,
+                    Some("builtin") => crate::spice::build_file(&p, crate::spice::Mode::Simulations).map(|(n, _)| n.text).map_err(|e| e.to_string())?,
                     Some("auto") => sim::netlist_with_preference(&p, &out, "auto")?,
                     _ => sim::netlist(&p, &out)?,
                 };
@@ -678,8 +750,7 @@ impl Server {
             }
             "dc_operating_point" => {
                 let timeout_s = simulation_timeout(a, 120)?;
-                self.commit()?;
-                let p = self.doc()?.path.clone().ok_or("save the schematic first")?;
+                let p = self.saved_schematic_path()?;
                 let op = sim::operating_point(&p, timeout_s)?;
                 Ok(vec![text(&op.json())])
             }
@@ -710,18 +781,23 @@ impl Server {
             }
             "run_simulation" => {
                 let timeout_s = simulation_timeout(a, 300)?;
-                self.commit()?;
-                let p = self.doc()?.path.clone().ok_or("save the schematic first")?;
-                let r = sim::simulate(&p, timeout_s)?;
+                let source_path = self.saved_schematic_path()?;
+                let path = sim::canonical(&source_path)?;
+                let source_bytes = read_file(&path)?.ok_or_else(|| format!("schematic no longer exists: {}", path.display()))?;
+                let dependencies = subcircuit_sources(&path, &source_bytes)?;
+                let input = SimulationInput::new(&path, "mcp", &source_bytes)?;
+                let (r, includes) = sim::simulate_tracking_includes(input.path(), timeout_s)?;
                 let mut sum = r.summary();
                 if !r.ok {
                     sum["log_tail"] = json!(r.log.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
                 }
-                self.sim = Some(r);
+                let run = SavedSimulation { source_path, source_bytes, dependencies, includes, result: r };
+                run.check_sources()?;
+                self.sim = Some(run);
                 Ok(vec![text(&sum)])
             }
             "get_results" => {
-                let r = self.sim.as_ref().ok_or("no results yet (run_simulation)")?;
+                let r = self.simulation_result()?;
                 let plots = r.find_all(s(a, "analysis"))?;
                 let names = strs(a, "vectors");
                 let at: Vec<f64> = a.get("at").and_then(|v| v.as_array()).map(|v| v.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
@@ -747,10 +823,11 @@ impl Server {
                                 if v.is_complex() {
                                     let re = sim::interp(&sc.re, &v.re, x);
                                     let im = sim::interp(&sc.re, v.im.as_ref().unwrap(), x);
-                                    if let (Some(re), Some(im)) = (re, im) {
+                                    let value = re.zip(im).map(|(re, im)| {
                                         let mag = (re * re + im * im).sqrt();
-                                        row.insert(v.name.clone(), json!({"re": re, "im": im, "mag": mag, "db": 20.0 * mag.max(1e-300).log10(), "phase_deg": im.atan2(re).to_degrees()}));
-                                    }
+                                        json!({"re": re, "im": im, "mag": mag, "db": 20.0 * mag.max(1e-300).log10(), "phase_deg": im.atan2(re).to_degrees()})
+                                    });
+                                    row.insert(v.name.clone(), value.unwrap_or(Value::Null));
                                 } else {
                                     row.insert(v.name.clone(), json!(sim::interp(&sc.re, &v.re, x)));
                                 }
@@ -780,7 +857,7 @@ impl Server {
                 Ok(vec![text(&json!(out))])
             }
             "plot_results" => {
-                let r = self.sim.as_ref().ok_or("no results yet (run_simulation)")?;
+                let r = self.simulation_result()?;
                 let plots = r.find_all(s(a, "analysis"))?;
                 let mut spec = crate::diagram::DiagramSpec::default();
                 if let Some(k) = s(a, "kind") {
@@ -1123,6 +1200,207 @@ fn call_tool(server: &mut Server, params: &Value) -> RpcResult {
 #[cfg(test)]
 mod protocol_tests {
     use super::*;
+
+    #[test]
+    fn failed_batch_add_preserves_the_schematic_and_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wire.sch");
+        let mut sch = Schematic::new_empty("wire");
+        sch.wires.push(crate::schematic::Wire::new(0, 100, 200, 100));
+        sch.save(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut server = Server::new();
+        server.doc = Some(Doc::open(&path).unwrap());
+
+        let error = server.call("add_components", &json!({"components": [
+            {"type": "R", "name": "R1", "x": 100, "y": 100},
+            {"type": "R", "name": "R1", "x": 300, "y": 300}
+        ]})).unwrap_err();
+        assert!(error.contains("already exists"));
+        assert_eq!(server.doc().unwrap().sch, sch);
+        assert!(!server.doc().unwrap().dirty);
+        server.call("get_netlist", &json!({"netlister": "builtin"})).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn failed_batch_delete_preserves_the_schematic_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("amp.sch");
+        let original = include_bytes!("../examples/inverting_amp.sch");
+        std::fs::write(&path, original).unwrap();
+        let mut server = Server::new();
+        server.doc = Some(Doc::open(&path).unwrap());
+        let before = server.doc().unwrap().sch.clone();
+
+        let error = server.call("delete_components", &json!({"names": ["R1", "missing"]})).unwrap_err();
+        assert!(error.contains("no component 'missing'"));
+        assert_eq!(server.doc().unwrap().sch, before);
+        assert!(!server.doc().unwrap().dirty);
+        let netlist = server.call("get_netlist", &json!({"netlister": "builtin"})).unwrap();
+        assert!(netlist[0]["text"].as_str().unwrap().lines().any(|line| line.starts_with("R1 ")));
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), original);
+    }
+
+    #[test]
+    fn deleting_a_component_leaves_unrelated_and_labelled_wires() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wires.sch");
+        let mut sch = Schematic::new_empty("wires");
+        sch.components.push(crate::library::new_component("R", "R1", 100, 100).unwrap());
+        let attached = crate::schematic::Wire::new(0, 100, 70, 100);
+        let unrelated = crate::schematic::Wire::new(400, 300, 470, 300);
+        let mut labelled = crate::schematic::Wire::new(130, 100, 200, 100);
+        labelled.set_label("keep", 180, 80, (170, 100));
+        sch.wires.extend([attached, unrelated.clone(), labelled.clone()]);
+        sch.save(&path).unwrap();
+        let mut server = Server::new();
+        server.doc = Some(Doc::open(&path).unwrap());
+        let response = server.call("delete_components", &json!({"names": ["R1"]})).unwrap();
+        let response: Value = serde_json::from_str(response[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(response["wires_removed"], 1);
+        let saved = Schematic::load(&path).unwrap();
+        assert!(saved.components.is_empty());
+        assert_eq!(saved.wires, vec![unrelated, labelled]);
+    }
+
+    #[test]
+    fn failed_connect_batch_does_not_keep_preceding_wires() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wire.sch");
+        let sch = Schematic::new_empty("wire");
+        sch.save(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut server = Server::new();
+        server.doc = Some(Doc::open(&path).unwrap());
+        let error = server.call("connect", &json!({
+            "nets": [["[100,100]", "[160,100]"], ["[300,300]", "[480,300]", "Missing.1"]],
+            "flip_passives": false, "improve": false
+        })).unwrap_err();
+        assert!(error.contains("Missing.1"));
+        assert!(server.doc().unwrap().sch.wires.is_empty());
+        server.call("get_netlist", &json!({"netlister": "builtin"})).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn unchanged_move_does_not_remove_a_wire_or_resave_the_schematic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unchanged.sch");
+        let mut sch = Schematic::new_empty("unchanged");
+        sch.components.push(crate::library::new_component("R", "R1", 100, 100).unwrap());
+        sch.wires.push(crate::schematic::Wire::new(0, 100, 70, 100));
+        let bytes = sch.serialize().replace('\n', "\r\n").into_bytes();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut server = Server::new();
+        server.doc = Some(Doc::open(&path).unwrap());
+        let result = server.call("move_components", &json!({
+            "moves": [{"name": "R1", "x": 102, "y": 100}]
+        })).unwrap();
+        let result: Value = serde_json::from_str(result[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result, json!({"moved": 0, "rerouted": []}));
+        assert_eq!(server.doc().unwrap().sch.wires, sch.wires);
+        assert!(!server.doc().unwrap().dirty);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn invalid_component_names_are_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("amp.sch");
+        let original = include_bytes!("../examples/inverting_amp.sch");
+        std::fs::write(&path, original).unwrap();
+        let mut server = Server::new();
+        server.doc = Some(Doc::open(&path).unwrap());
+        for name in ["", "gain resistor", "a\nb", "\"quoted\""] {
+            let error = server.call("update_component", &json!({"name": "R2", "new_name": name})).unwrap_err();
+            assert!(error.contains("component name must be nonempty"));
+        }
+        assert!(Doc::open(&path).unwrap().sch.component("R2").is_some());
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), original);
+    }
+
+    #[test]
+    fn duplicate_rename_rejects_case_variants_and_keeps_previous_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("amp.sch");
+        let original = include_bytes!("../examples/inverting_amp.sch");
+        std::fs::write(&path, original).unwrap();
+        let mut server = Server::new();
+        server.doc = Some(Doc::open(&path).unwrap());
+        let before = server.doc().unwrap().sch.clone();
+
+        let error = server.call("update_component", &json!({
+            "name": "R2", "new_name": "r1", "props": {"R": "100k"}
+        })).unwrap_err();
+        assert!(error.contains("already exists"));
+        assert_eq!(server.doc().unwrap().sch, before);
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), original);
+    }
+
+    #[test]
+    fn result_tools_reject_a_changed_or_removed_schematic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("amp.sch");
+        let original = include_bytes!("../examples/inverting_amp.sch");
+        std::fs::write(&path, original).unwrap();
+        let mut server = Server::new();
+        server.doc = Some(Doc::open(&path).unwrap());
+        server.sim = Some(SavedSimulation {
+            source_path: path.clone(),
+            source_bytes: original.to_vec(),
+            dependencies: BTreeMap::new(),
+            includes: sim::IncludeSources::new(),
+            result: SimResult::default(),
+        });
+        assert!(server.simulation_result().is_ok());
+
+        server.call("update_component", &json!({"name": "R2", "props": {"R": "100k"}})).unwrap();
+        for name in ["get_results", "plot_results"] {
+            let error = server.call(name, &json!({})).unwrap_err();
+            assert!(error.contains("changed since the last simulation"));
+        }
+
+        std::fs::write(&path, original).unwrap();
+        assert!(server.simulation_result().is_ok());
+        std::fs::remove_file(&path).unwrap();
+        assert!(server.simulation_result().is_err());
+    }
+
+    #[test]
+    fn result_tools_reject_changes_in_nested_subcircuits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root.sch");
+        let mid = dir.path().join("middle/cell.sch");
+        let leaf = dir.path().join("leaf.sch");
+        for (path, reference) in [(&root, "middle/cell.sch"), (&mid, "../leaf.sch")] {
+            let mut sch = Schematic::new_empty("test");
+            let mut sub = crate::library::new_component("Sub", "SUB1", 0, 0).unwrap();
+            sub.props[0].value = reference.to_string();
+            sch.components.push(sub);
+            sch.save(path).unwrap();
+        }
+        Schematic::new_empty("leaf").save(&leaf).unwrap();
+        let source_bytes = std::fs::read(&root).unwrap();
+        let dependencies = subcircuit_sources(&root, &source_bytes).unwrap();
+        assert_eq!(dependencies.len(), 2);
+        let mut server = Server::new();
+        server.doc = Some(Doc::open(&root).unwrap());
+        server.sim = Some(SavedSimulation {
+            source_path: root,
+            source_bytes,
+            dependencies,
+            includes: sim::IncludeSources::new(),
+            result: SimResult::default(),
+        });
+        assert!(server.simulation_result().is_ok());
+
+        Schematic::new_empty("changed").save(&leaf).unwrap();
+        for name in ["get_results", "plot_results"] {
+            let error = server.call(name, &json!({})).unwrap_err();
+            assert!(error.contains("leaf.sch changed since the last simulation"));
+        }
+    }
 
     #[test]
     fn simulation_calls_reject_negative_timeouts() {

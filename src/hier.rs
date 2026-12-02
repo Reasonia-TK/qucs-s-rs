@@ -2,7 +2,7 @@
 //! find the file behind a `Sub` component.
 
 use crate::doc::{snap, Doc};
-use crate::schematic::Schematic;
+use crate::schematic::{read_file, Schematic};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,6 +23,37 @@ pub fn sub_file(doc: &Doc, comp: &str) -> Result<PathBuf, String> {
         return Err(format!("subcircuit file not found: {}", abs.display()));
     }
     Ok(abs)
+}
+
+/// Collect the files referenced by active Sub components, including nested references.
+pub(crate) fn subcircuit_sources(path: &Path, contents: &[u8]) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>, String> {
+    let sch = Schematic::parse(&String::from_utf8_lossy(contents))?;
+    let mut sources = BTreeMap::new();
+    let mut visited = HashSet::new();
+    let mut pending = vec![(path.to_path_buf(), sch)];
+    while let Some((file, sch)) = pending.pop() {
+        let dir = file.parent().unwrap_or(Path::new("."));
+        // Resolve aliases for cycle detection while retaining the path by which
+        // each subcircuit was referenced, including missing files.
+        if !visited.insert((crate::sim::canonical(&file)?, crate::sim::canonical(dir)?)) {
+            continue;
+        }
+        for c in sch.components.iter().filter(|c| c.typ == "Sub" && c.active & 3 == 1) {
+            let Some(prop) = c.props.first().filter(|p| !p.value.is_empty()) else { continue };
+            let reference = dir.join(&prop.value);
+            if sources.contains_key(&reference) {
+                continue;
+            }
+            let bytes = read_file(&reference)?;
+            if let Some(bytes) = &bytes {
+                if let Ok(sub) = Schematic::parse(&String::from_utf8_lossy(bytes)) {
+                    pending.push((reference.clone(), sub));
+                }
+            }
+            sources.insert(reference, bytes);
+        }
+    }
+    Ok(sources)
 }
 
 enum NetKind {
