@@ -78,6 +78,7 @@ impl Drop for SimulationInput {
 enum Blocker {
     SaveRequired,
     NoAnalysis,
+    NoAnalysisOutput,
     MissingNgspice(String),
     MissingQucs(String),
     Snapshot(String),
@@ -88,6 +89,8 @@ impl Blocker {
     fn from_error(error: String) -> Self {
         if error.contains("schematic contains no simulation") {
             Self::NoAnalysis
+        } else if error == sim::NO_ANALYSIS_OUTPUT {
+            Self::NoAnalysisOutput
         } else if error.contains("ngspice not found") || error.contains("cannot run ngspice") {
             Self::MissingNgspice(error)
         } else if error.contains("Install Qucs-S") || error.contains("qucs-s not found") {
@@ -101,6 +104,7 @@ impl Blocker {
         match self {
             Self::SaveRequired => "この回路図には保存先がありません",
             Self::NoAnalysis => "有効な解析設定がありません",
+            Self::NoAnalysisOutput => "保存する解析結果が指定されていません",
             Self::MissingNgspice(_) => "ngspice を起動できません",
             Self::MissingQucs(_) => "内蔵ネットリストで扱えない部品または解析があります",
             Self::Snapshot(_) => "解析用の回路図を作成できません",
@@ -110,7 +114,7 @@ impl Blocker {
 
     fn detail(&self) -> Option<&str> {
         match self {
-            Self::SaveRequired | Self::NoAnalysis => None,
+            Self::SaveRequired | Self::NoAnalysis | Self::NoAnalysisOutput => None,
             Self::MissingNgspice(s)
             | Self::MissingQucs(s)
             | Self::Snapshot(s)
@@ -457,6 +461,10 @@ impl App {
                                 place = Some((kind, label));
                             }
                         }
+                    }
+                    Blocker::NoAnalysisOutput => {
+                        ui.label("ネットラベル、プローブ、または出力式を追加してください。");
+                        retry = ui.button("再実行").clicked();
                     }
                     Blocker::MissingNgspice(_) => {
                         ui.hyperlink_to("ngspice の入手先", "https://ngspice.sourceforge.io/");

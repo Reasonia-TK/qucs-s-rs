@@ -2,14 +2,18 @@
 //! ngspice runs in batch mode and the raw / print outputs are parsed.
 
 use serde_json::{json, Value};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const NO_WINDOW: u32 = 0x0800_0000;
+
+const QUCS_NETLIST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn first_existing(c: &[Option<PathBuf>]) -> Option<PathBuf> {
     c.iter().flatten().find(|p| p.is_file()).cloned()
@@ -71,47 +75,151 @@ fn netlister_pref() -> String {
 
 /// Netlist a saved schematic: the built-in netlister, or qucs-s for parts it does not know.
 pub fn netlist(sch_path: &Path, out: &Path) -> Result<String, String> {
-    let pref = netlister_pref();
-    if pref != "qucs-s" && pref != "qucs" {
-        match crate::spice::build_file(sch_path, crate::spice::Mode::Simulations) {
-            Ok((n, _)) => {
-                if let Some(d) = out.parent() {
-                    let _ = std::fs::create_dir_all(d);
-                }
-                std::fs::write(out, &n.text).map_err(|e| format!("{}: {e}", out.display()))?;
-                return Ok(n.text);
+    netlist_with_preference(sch_path, out, &netlister_pref())
+}
+
+pub fn netlist_with_preference(sch_path: &Path, out: &Path, pref: &str) -> Result<String, String> {
+    if pref == "qucs-s" || pref == "qucs" {
+        return netlist_qucs_s(sch_path, out);
+    }
+    match crate::spice::build_file(sch_path, crate::spice::Mode::Simulations) {
+        Ok((n, _)) => {
+            if let Some(d) = out.parent() {
+                let _ = fs::create_dir_all(d);
             }
-            Err(missing) => {
-                if pref == "builtin" || qucs_s_path().is_err() {
-                    return Err(format!(
-                        "the built-in netlister cannot translate: {}\nInstall Qucs-S (it is then used automatically) or replace these parts.",
-                        missing.join(", ")
-                    ));
-                }
+            fs::write(out, &n.text).map_err(|e| format!("{}: {e}", out.display()))?;
+            Ok(n.text)
+        }
+        Err(missing) => {
+            let reason = format!("the built-in netlister cannot translate: {}", missing.join(", "));
+            if pref == "builtin" {
+                return Err(reason);
             }
+            let q = qucs_s_path().map_err(|e| format!("{reason}\n{e}"))?;
+            run_qucs_netlister(&q, sch_path, out).map_err(|e| format!("{reason}\n{e}"))
         }
     }
-    netlist_qucs_s(sch_path, out)
 }
 
 /// Netlist a saved schematic with qucs-s.
 pub fn netlist_qucs_s(sch_path: &Path, out: &Path) -> Result<String, String> {
-    let _ = std::fs::remove_file(out);
-    let q = qucs_s_path()?;
-    let o = cmd(&q)
+    run_qucs_netlister(&qucs_s_path()?, sch_path, out)
+}
+
+fn run_qucs_netlister(q: &Path, sch_path: &Path, out: &Path) -> Result<String, String> {
+    let sch_path = canonical(sch_path)?;
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("cannot create netlist output directory {}: {e}", parent.display()))?;
+    // Qucs-S opens a modal dialog if it cannot open its output file. Give it a
+    // writable, private directory and publish the netlist only after success.
+    let staging = tempfile::Builder::new()
+        .prefix(".qucs-netlist-")
+        .tempdir_in(canonical(parent)?)
+        .map_err(|e| format!("cannot stage netlist in {}: {e}", parent.display()))?;
+    let net_path = staging.path().join("netlist.cir");
+    let log_path = staging.path().join("qucs-s.log");
+    // Redirect to a file so waiting for Qucs-S never depends on EOF from a
+    // pipe that a descendant process may still have open.
+    let log = fs::File::create(&log_path).map_err(|e| format!("cannot create Qucs-S log: {e}"))?;
+    let stderr = log.try_clone().map_err(|e| format!("cannot redirect Qucs-S diagnostics: {e}"))?;
+    let mut child = cmd(q)
         .args(["-n", "--ngspice", "-i"])
-        .arg(sch_path)
+        .arg(&sch_path)
         .arg("-o")
-        .arg(out)
-        .output()
-        .map_err(|e| format!("cannot run qucs-s: {e}"))?;
-    if !out.exists() {
-        let mut msg = String::from_utf8_lossy(&o.stderr).to_string();
-        msg.push_str(&String::from_utf8_lossy(&o.stdout));
-        let msg: Vec<&str> = msg.lines().filter(|l| !l.starts_with("Warning:")).collect();
-        return Err(format!("qucs-s failed to create a netlist:\n{}", msg.join("\n")));
+        .arg(&net_path)
+        .stdout(log)
+        .stderr(stderr)
+        .spawn()
+        .map_err(|e| format!("cannot run {}: {e}", q.display()))?;
+    let diagnostic = |error: String| {
+        let mut bytes = Vec::new();
+        if let Ok(log) = fs::File::open(&log_path) {
+            let _ = log.take(64 * 1024).read_to_end(&mut bytes);
+        }
+        let log = String::from_utf8_lossy(&bytes);
+        let message = format!("qucs-s failed to create a netlist for {}: {error}", sch_path.display());
+        if log.trim().is_empty() {
+            message
+        } else {
+            format!("{message}\n{}", log.trim())
+        }
+    };
+    let status = wait_for_process(&mut child, "qucs-s", QUCS_NETLIST_TIMEOUT).map_err(diagnostic)?;
+    if !status.success() {
+        return Err(diagnostic(status.to_string()));
     }
-    Ok(String::from_utf8_lossy(&std::fs::read(out).map_err(|e| e.to_string())?).to_string())
+    let bytes = fs::read(&net_path)
+        .map_err(|e| diagnostic(format!("cannot read generated netlist: {e}")))?;
+    let net = String::from_utf8_lossy(&bytes);
+    if !net.lines().any(|line| line.trim().eq_ignore_ascii_case(".end")) {
+        return Err(diagnostic("generated netlist is empty or incomplete (missing .end)".into()));
+    }
+    fs::rename(&net_path, out).map_err(|e| format!("cannot write netlist {}: {e}", out.display()))?;
+    Ok(net.into_owned())
+}
+
+fn wait_for_process(child: &mut Child, name: &str, timeout: Duration) -> Result<ExitStatus, String> {
+    let started = Instant::now();
+    let error = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(e) => break format!("cannot wait for {name}: {e}"),
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break format!("{name} timed out after {} s", timeout.as_secs_f64());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    };
+    if let Err(e) = child.kill() {
+        return Err(format!("{error}; cannot terminate {name}: {e}"));
+    }
+    if let Err(e) = child.wait() {
+        return Err(format!("{error}; cannot reap {name}: {e}"));
+    }
+    Err(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn timeout_terminates_and_reaps_process() {
+        #[cfg(windows)]
+        let mut child = cmd(Path::new("powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60"])
+            .spawn()
+            .unwrap();
+        #[cfg(unix)]
+        let mut child = cmd(Path::new("sleep")).arg("60").spawn().unwrap();
+
+        let result = wait_for_process(&mut child, "qucs-s", Duration::from_millis(100));
+        assert!(result.unwrap_err().contains("timed out"));
+        assert!(!child.try_wait().unwrap().unwrap().success());
+    }
+
+    #[test]
+    fn reports_when_an_analysis_has_no_saved_output() {
+        assert_eq!(
+            simulation_outputs(".control\nreset\nexit\n.endc\n"),
+            Err(NO_ANALYSIS.into())
+        );
+        assert_eq!(
+            simulation_outputs(".CONTROL\nAC DEC 10 1 100\nexit\n.ENDC\n"),
+            Err(NO_ANALYSIS_OUTPUT.into())
+        );
+        assert_eq!(
+            simulation_outputs(".control\nac dec 10 1 100\nwrite ac.plot v(out)\n.endc\n"),
+            Ok(vec!["ac.plot".into()])
+        );
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -466,6 +574,37 @@ fn output_files(net: &str) -> Vec<String> {
     files
 }
 
+const NO_ANALYSIS: &str =
+    "the schematic contains no simulation (add one with add_simulation: tr, ac, dc ...)";
+pub(crate) const NO_ANALYSIS_OUTPUT: &str =
+    "the simulation has no output to save (add a net label, probe, or output equation)";
+
+pub(crate) fn simulation_outputs(net: &str) -> Result<Vec<String>, String> {
+    let mut in_control = false;
+    let mut has_control = false;
+    let mut has_analysis = false;
+    for command in net.lines().filter_map(|line| line.split_whitespace().next()) {
+        match command.to_ascii_lowercase().as_str() {
+            ".control" => {
+                has_control = true;
+                in_control = true;
+            }
+            ".endc" => in_control = false,
+            "ac" | "dc" | "op" | "tran" | "noise" | "sp" | "pz" | "sens" | "tf" | "disto"
+            | "fft" | "fourier" | "run" if in_control => has_analysis = true,
+            _ => {}
+        }
+    }
+    let expected = output_files(net);
+    if !has_control || (expected.is_empty() && !has_analysis) {
+        return Err(NO_ANALYSIS.into());
+    }
+    if expected.is_empty() {
+        return Err(NO_ANALYSIS_OUTPUT.into());
+    }
+    Ok(expected)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SimResult {
     pub ok: bool,
@@ -582,6 +721,9 @@ pub fn operating_point(sch_path: &Path, timeout_s: u64) -> Result<OperatingPoint
     let net_path = workdir.join(format!("{stem}_op.cir"));
     std::fs::write(&net_path, &n.text).map_err(|e| e.to_string())?;
     let r = run_netlist(&n.text, &workdir, &net_path, timeout_s)?;
+    if !r.ok {
+        return Err(format!("ngspice operating point failed:\n{}", r.errors.join("\n")));
+    }
     let plot = r.plots.iter().find(|p| p.kind == "op").ok_or_else(|| format!("ngspice gave no operating point:\n{}", r.errors.join("\n")))?;
     let value = |name: &str| plot.vectors.iter().find(|v| v.name.eq_ignore_ascii_case(name) || v.name.eq_ignore_ascii_case(&format!("v({name})"))).and_then(|v| v.re.first().copied());
     let net_volts = n.node_names.iter().map(|nm| if nm == "0" { Some(0.0) } else { value(nm) }).collect();
@@ -620,64 +762,54 @@ pub fn simulate(sch_path: &Path, timeout_s: u64) -> Result<SimResult, String> {
 pub fn run_netlist(net: &str, workdir: &Path, net_path: &Path, timeout_s: u64) -> Result<SimResult, String> {
     let workdir = workdir.to_path_buf();
     let net_path = net_path.to_path_buf();
-    let expected = output_files(net);
-    if !net.to_ascii_lowercase().contains(".control") || expected.is_empty() {
-        return Err("the schematic contains no simulation (add one with add_simulation: tr, ac, dc ...)".into());
-    }
+    let expected = simulation_outputs(net)?;
     for f in &expected {
-        let _ = std::fs::remove_file(workdir.join(f));
+        if let Err(e) = fs::remove_file(workdir.join(f)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("cannot remove previous simulation output '{f}': {e}"));
+            }
+        }
     }
     let ng = ngspice_path()?;
+    // A subprocess may inherit these handles. A regular file lets us read the
+    // diagnostics already written without waiting for that process to exit.
+    let capture = tempfile::NamedTempFile::new_in(&workdir)
+        .map_err(|e| format!("cannot create ngspice log: {e}"))?;
+    let stdout = capture.reopen().map_err(|e| format!("cannot open ngspice log: {e}"))?;
+    let stderr = stdout.try_clone().map_err(|e| format!("cannot redirect ngspice diagnostics: {e}"))?;
     let t0 = Instant::now();
     let mut child = cmd(&ng)
         .arg("-b")
         .arg(net_path.file_name().ok_or("netlist path has no file name")?)
         .current_dir(&workdir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()
         .map_err(|e| format!("cannot run ngspice: {e}"))?;
-    // read output in threads to avoid pipe dead-locks
-    let (Some(mut so), Some(mut se)) = (child.stdout.take(), child.stderr.take()) else {
-        let _ = child.kill();
-        return Err("cannot capture ngspice output".into());
+    let failure = match wait_for_process(&mut child, "ngspice", Duration::from_secs(timeout_s)) {
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(format!("ngspice exited unsuccessfully ({status})")),
+        Err(error) => Some(error),
     };
-    let h1 = std::thread::spawn(move || {
-        let mut s = String::new();
-        let mut b = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut so, &mut b);
-        s.push_str(&String::from_utf8_lossy(&b));
-        s
-    });
-    let h2 = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut se, &mut b);
-        String::from_utf8_lossy(&b).to_string()
-    });
-    let mut timed_out = false;
-    loop {
-        if let Ok(Some(_)) = child.try_wait() {
-            break;
-        }
-        if t0.elapsed().as_secs() > timeout_s {
-            let _ = child.kill();
-            timed_out = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let mut log = h1.join().unwrap_or_default();
-    let err = h2.join().unwrap_or_default();
-    if !err.is_empty() {
-        log.push('\n');
-        log.push_str(&err);
-    }
-    if timed_out {
-        log.push_str(&format!("\nngspice timed out after {timeout_s}s"));
-    }
     let elapsed = t0.elapsed().as_secs_f64();
-    let _ = std::fs::write(workdir.join("ngspice.log"), &log);
-    let mut errors = Vec::new();
+    let log_file = capture.as_file();
+    let log_len = log_file.metadata().map_err(|e| format!("cannot stat ngspice log: {e}"))?.len();
+    let mut bytes = Vec::new();
+    log_file
+        .take(log_len)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read ngspice log: {e}"))?;
+    let mut log = String::from_utf8_lossy(&bytes).into_owned();
+    if let Some(error) = &failure {
+        if !log.is_empty() && !log.ends_with('\n') {
+            log.push('\n');
+        }
+        log.push_str(error);
+        log.push('\n');
+    }
+    let _ = fs::write(workdir.join("ngspice.log"), &log);
+    let mut ok = failure.is_none();
+    let mut errors: Vec<_> = failure.into_iter().collect();
     let mut warnings = Vec::new();
     for line in log.lines() {
         let l = line.to_ascii_lowercase();
@@ -698,11 +830,16 @@ pub fn run_netlist(net: &str, workdir: &Path, net_path: &Path, timeout_s: u64) -
         let p = workdir.join(f);
         let Ok(data) = std::fs::read(&p) else {
             errors.push(format!("expected output '{f}' was not produced"));
+            ok = false;
             continue;
         };
         let base = short_name(f);
+        let count_before = plots.len();
         if f.ends_with(".print") {
-            plots.push(parse_print(&String::from_utf8_lossy(&data), &base));
+            let plot = parse_print(&String::from_utf8_lossy(&data), &base);
+            if !plot.vectors.is_empty() {
+                plots.push(plot);
+            }
         } else {
             let mut sub = parse_raw(&data, &base);
             let res = workdir.join(format!("spice4qucs.{base}.cir.res"));
@@ -715,10 +852,13 @@ pub fn run_netlist(net: &str, workdir: &Path, net_path: &Path, timeout_s: u64) -
             }
             plots.extend(sub);
         }
+        if plots.len() == count_before {
+            errors.push(format!("expected output '{f}' contains no readable data"));
+            ok = false;
+        }
     }
     errors.truncate(30);
     warnings.truncate(30);
-    let ok = !plots.is_empty() && !errors.iter().any(|e| e.contains("expected output"));
     let tail: String = log.chars().rev().take(4000).collect::<Vec<_>>().into_iter().rev().collect();
     Ok(SimResult { ok, plots, errors, warnings, log: tail, workdir, netlist: net_path, elapsed })
 }

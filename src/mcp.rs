@@ -135,6 +135,12 @@ fn s<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
 fn i(a: &Value, k: &str) -> Option<i32> {
     a.get(k).and_then(|v| v.as_f64()).map(|f| f.round() as i32)
 }
+fn simulation_timeout(a: &Value, default: u64) -> Result<u64, String> {
+    match a.get("timeout_s") {
+        None => Ok(default),
+        Some(value) => value.as_u64().ok_or_else(|| "timeout_s must be a non-negative integer".into()),
+    }
+}
 fn b(a: &Value, k: &str) -> Option<bool> {
     a.get(k).and_then(|v| v.as_bool())
 }
@@ -309,6 +315,7 @@ impl Server {
                     }
                     let (mut x, mut y) = (i(it, "x").unwrap_or(0), i(it, "y").unwrap_or(0));
                     let name = d.add_component(typ, s(it, "name"), x, y, i(it, "rotate"), b(it, "mirror"), &props)?;
+                    let index = d.sch.components.len() - 1;
                     if let Some(al) = it.get("align") {
                         let conn = d.conn();
                         let pin = s(al, "pin").ok_or("align.pin required")?;
@@ -321,6 +328,7 @@ impl Server {
                         c.x = crate::doc::snap(x);
                         c.y = crate::doc::snap(y);
                     }
+                    d.connect_placed_component(index);
                     added.push(name);
                 }
                 let conn = self.doc()?.conn();
@@ -632,7 +640,9 @@ impl Server {
                 Ok(vec![text(&json!({"name": n, "component": c}))])
             }
             "run_monte_carlo" => {
-                self.commit()?;
+                if self.doc.as_ref().is_some_and(|doc| doc.dirty) {
+                    self.commit()?;
+                }
                 let p = self.doc()?.path.clone().ok_or("save the schematic first")?;
                 let spec = crate::montecarlo::spec_from_json(a);
                 let res = crate::montecarlo::run(&p, &spec)?;
@@ -658,17 +668,19 @@ impl Server {
                 let p = self.doc()?.path.clone().ok_or("save the schematic first")?;
                 let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "netlist".into());
                 let out = std::env::temp_dir().join("qucs-s-rs").join(format!("{stem}.cir"));
-                let net = match s(a, "netlister").unwrap_or("auto") {
-                    "qucs-s" | "qucs" => sim::netlist_qucs_s(&p, &out)?,
-                    "builtin" => crate::spice::build_file(&p, crate::spice::Mode::Simulations).map(|(n, _)| n.text).map_err(|m| format!("the built-in netlister cannot translate: {}", m.join(", ")))?,
+                let net = match s(a, "netlister") {
+                    Some("qucs-s" | "qucs") => sim::netlist_qucs_s(&p, &out)?,
+                    Some("builtin") => crate::spice::build_file(&p, crate::spice::Mode::Simulations).map(|(n, _)| n.text).map_err(|m| format!("the built-in netlister cannot translate: {}", m.join(", ")))?,
+                    Some("auto") => sim::netlist_with_preference(&p, &out, "auto")?,
                     _ => sim::netlist(&p, &out)?,
                 };
                 Ok(vec![json!({"type": "text", "text": net})])
             }
             "dc_operating_point" => {
+                let timeout_s = simulation_timeout(a, 120)?;
                 self.commit()?;
                 let p = self.doc()?.path.clone().ok_or("save the schematic first")?;
-                let op = sim::operating_point(&p, i(a, "timeout_s").unwrap_or(120) as u64)?;
+                let op = sim::operating_point(&p, timeout_s)?;
                 Ok(vec![text(&op.json())])
             }
             "create_subcircuit" => {
@@ -697,9 +709,10 @@ impl Server {
                 Ok(vec![text(&info)])
             }
             "run_simulation" => {
+                let timeout_s = simulation_timeout(a, 300)?;
                 self.commit()?;
                 let p = self.doc()?.path.clone().ok_or("save the schematic first")?;
-                let r = sim::simulate(&p, i(a, "timeout_s").unwrap_or(300) as u64)?;
+                let r = sim::simulate(&p, timeout_s)?;
                 let mut sum = r.summary();
                 if !r.ok {
                     sum["log_tail"] = json!(r.log.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
@@ -881,7 +894,7 @@ impl Server {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         self.snap_counter += 1;
         let ts = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        Ok(dir.join(format!("{}_{kind}_{}_{:03}.png", p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), ts % 1_000_000, self.snap_counter)))
+        Ok(dir.join(format!("{}_{kind}_{}_{}_{:03}.png", p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), ts % 1_000_000, std::process::id(), self.snap_counter)))
     }
 
     fn snapshot(&mut self, a: &Value) -> Result<Vec<Value>, String> {
@@ -1110,6 +1123,16 @@ fn call_tool(server: &mut Server, params: &Value) -> RpcResult {
 #[cfg(test)]
 mod protocol_tests {
     use super::*;
+
+    #[test]
+    fn simulation_calls_reject_negative_timeouts() {
+        for tool in ["run_simulation", "dc_operating_point"] {
+            let error = Server::new().call(tool, &json!({"timeout_s": -1})).unwrap_err();
+            assert_eq!(error, "timeout_s must be a non-negative integer");
+        }
+        assert_eq!(simulation_timeout(&json!({}), 120), Ok(120));
+        assert_eq!(simulation_timeout(&json!({"timeout_s": 0}), 120), Ok(0));
+    }
 
     fn modern(method: &str, extra: Value) -> Value {
         let mut params = json!({"_meta": {META_VERSION: MODERN_VERSION, "io.modelcontextprotocol/clientCapabilities": {}}});

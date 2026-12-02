@@ -18,6 +18,10 @@ serde_json = { version = "1", features = ["preserve_order"] }
 base64 = "0.23"
 rfd = "0.18"
 miniz_oxide = "0.8"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [profile.release]
 opt-level = 3

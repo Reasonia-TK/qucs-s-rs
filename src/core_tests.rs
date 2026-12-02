@@ -108,6 +108,60 @@ fn pin_in_the_middle_of_a_wire_is_not_connected() {
 }
 
 #[test]
+fn placing_a_resistor_inserts_it_in_series_and_undo_restores_the_wire() {
+    let mut doc = Doc::new(Schematic::new_empty("insert"), None);
+    let mut wire = Wire::new(0, 100, 200, 100);
+    wire.set_label("right", 170, 80, (160, 100));
+    doc.sch.wires.push(wire.clone());
+    doc.checkpoint();
+    doc.add_component("R", Some("R1"), 100, 100, None, None, &none()).unwrap();
+    doc.connect_placed_component(0);
+
+    assert_eq!(doc.sch.wires.len(), 2);
+    assert_eq!(doc.sch.wires[0].p2(), (70, 100));
+    assert_eq!(doc.sch.wires[1].p1(), (130, 100));
+    assert_eq!(doc.sch.wires[1].label_anchor(), (160, 100));
+    let reopened = Schematic::parse(&doc.sch.serialize()).unwrap();
+    let conn = Connectivity::build(&reopened, None);
+    let left = conn.find_pin("R1.1").unwrap().net;
+    let right = conn.find_pin("R1.2").unwrap().net;
+    assert_ne!(left, right);
+    assert_eq!(conn.wire_net, vec![left, right]);
+    assert_eq!(conn.nets[right].name, "right");
+
+    assert!(doc.undo());
+    assert_eq!(doc.sch.wires, vec![wire]);
+    assert!(doc.sch.components.is_empty());
+}
+
+#[test]
+fn placing_a_rotated_component_joins_its_pin_to_a_wire_interior() {
+    let mut doc = Doc::new(Schematic::new_empty("branch"), None);
+    doc.sch.wires.push(Wire::new(0, 130, 200, 130));
+    doc.add_component("R", Some("R1"), 100, 100, Some(1), None, &none()).unwrap();
+    doc.connect_placed_component(0);
+
+    let conn = doc.conn();
+    let branch = conn.find_pin("R1.1").unwrap().net;
+    assert_eq!(conn.wire_net, vec![branch, branch]);
+    assert_ne!(conn.find_pin("R1.2").unwrap().net, branch);
+}
+
+#[test]
+fn placing_a_component_on_an_existing_node_keeps_crossing_wire_separate() {
+    let mut doc = Doc::new(Schematic::new_empty("crossover"), None);
+    doc.sch.wires.push(Wire::new(0, 130, 200, 130));
+    doc.sch.wires.push(Wire::new(100, 130, 100, 200));
+    doc.add_component("R", Some("R1"), 100, 100, Some(1), None, &none()).unwrap();
+    doc.connect_placed_component(0);
+
+    let conn = doc.conn();
+    assert_eq!(doc.sch.wires.len(), 2);
+    assert_eq!(conn.find_pin("R1.1").unwrap().net, conn.wire_net[1]);
+    assert_ne!(conn.wire_net[0], conn.wire_net[1]);
+}
+
+#[test]
 fn same_label_joins_separate_islands() {
     let mut s = Schematic::new_empty("t");
     s.components.push(crate::library::new_component("R", "R1", 100, 100).unwrap());

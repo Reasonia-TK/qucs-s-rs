@@ -145,13 +145,14 @@ fn tolerance(spec: &McSpec, name: &str) -> f64 {
 /// Run the Monte Carlo analysis for a saved schematic.
 pub fn run(sch_path: &Path, spec: &McSpec) -> Result<McResult, String> {
     let sch_path = sim::canonical(sch_path)?;
-    let (base, stem) = sim::work_dir(&sch_path, "mc")?;
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let (root, stem) = sim::work_dir(&sch_path, "mc")?;
+    std::fs::create_dir_all(&root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
+    // Keep each batch's output available without replacing a previous or concurrent batch.
+    let batch = tempfile::Builder::new().prefix("batch-").tempdir_in(&root)
+        .map_err(|e| format!("cannot create Monte Carlo batch in {}: {e}", root.display()))?;
+    let base = batch.path();
     let net = sim::netlist(&sch_path, &base.join("nominal.cir"))?;
-    if !net.to_ascii_lowercase().contains(".control") {
-        return Err("the schematic contains no simulation (add one with add_simulation)".into());
-    }
+    sim::simulation_outputs(&net)?;
     let elems = variable_elements(&net);
     let varied: Vec<&(usize, String, usize, f64)> = elems.iter().filter(|e| tolerance(spec, &e.1) > 0.0).collect();
     if varied.is_empty() {
@@ -211,6 +212,7 @@ pub fn run(sch_path: &Path, spec: &McSpec) -> Result<McResult, String> {
     let mut runs_out = std::mem::take(&mut *results.lock().unwrap_or_else(|e| e.into_inner()));
     runs_out.sort_by_key(|r| r.0);
     let summary = summarize(&runs_out, &params, spec, &varied.iter().map(|v| (v.1.clone(), tolerance(spec, &v.1))).collect::<Vec<_>>());
+    let _ = batch.keep();
     Ok(McResult { runs: runs_out, summary })
 }
 
@@ -303,6 +305,9 @@ fn summarize(runs: &[(usize, Result<SimResult, String>)], params: &[Vec<(String,
         let mut vals: Vec<(usize, f64)> = Vec::new();
         for (k, r) in runs {
             let Ok(r) = r else { continue };
+            if !r.ok {
+                continue;
+            }
             let Ok(p) = r.find(analysis.as_deref()) else { continue };
             let x = at.unwrap_or_else(|| p.scale().map(|s| *s.re.last().unwrap_or(&0.0)).unwrap_or(0.0));
             if let Some((v, _)) = value_at(p, vname, x) {

@@ -47,6 +47,9 @@ fn usage() -> ! {
 }
 
 fn main() {
+    #[cfg(windows)]
+    prevent_stdio_handle_leak();
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("gui");
     match cmd {
@@ -113,6 +116,9 @@ fn main() {
             }
             let r = sim::simulate(&PathBuf::from(&args[1]), 300).unwrap_or_else(|e| fail(&e));
             println!("{}", serde_json::to_string_pretty(&r.summary()).unwrap_or_default());
+            if !r.ok {
+                std::process::exit(1);
+            }
         }
         "op" => {
             if args.len() < 2 {
@@ -126,6 +132,30 @@ fn main() {
         "gui" => gui::run(args.get(1).map(PathBuf::from)),
         other if other.ends_with(".sch") => gui::run(Some(PathBuf::from(other))),
         _ => usage(),
+    }
+}
+
+#[cfg(windows)]
+fn prevent_stdio_handle_leak() {
+    use windows_sys::Win32::Foundation::{
+        SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    // Command duplicates the handles explicitly passed to the child. Clear
+    // inheritance on the originals so a simulator cannot hold the CLI/MCP
+    // client's pipes open after this process exits.
+    for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: GetStdHandle returns a handle owned by this process or an
+        // invalid value. Changing inheritance does not close the handle.
+        unsafe {
+            let handle = GetStdHandle(stream);
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
     }
 }
 

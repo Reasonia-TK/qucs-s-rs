@@ -232,6 +232,35 @@ impl Doc {
         Ok(name)
     }
 
+    /// Connect a newly placed component after its final position is known.
+    pub fn connect_placed_component(&mut self, index: usize) {
+        if self.sch.wires.is_empty() {
+            return;
+        }
+        let dir = self.dir();
+        let placed = library::place(&self.sch.components[index], dir.as_deref());
+        if placed.pins.is_empty() {
+            return;
+        }
+        let pins: HashSet<_> = placed.pins.iter().map(|pin| (pin.x, pin.y)).collect();
+        let mut nodes: HashSet<_> = self.sch.wires.iter().flat_map(|w| [w.p1(), w.p2()]).collect();
+        for (i, component) in self.sch.components.iter().enumerate() {
+            if i != index {
+                let other = library::place(component, dir.as_deref());
+                nodes.extend(other.pins.into_iter().map(|pin| (pin.x, pin.y)));
+            }
+        }
+        for pin in placed.pins {
+            let point = (pin.x, pin.y);
+            // An existing junction already defines which wires are connected here.
+            if nodes.insert(point) {
+                self.sch.wires = split_wires_at(std::mem::take(&mut self.sch.wires), point);
+            }
+        }
+        // Remove the direct wire between two pins of the new component.
+        self.sch.wires.retain(|w| w.is_point() || !(pins.contains(&w.p1()) && pins.contains(&w.p2())));
+    }
+
     /// Put the component text where Qucs would, avoiding the symbol body.
     pub fn default_label_pos(&mut self, i: usize) {
         self.place_label(i, None);

@@ -3135,9 +3135,11 @@ impl App {
                         };
                         match self.doc.add_component(&typ, None, x, y, Some(self.place_rot), None, &props) {
                             Ok(n) => {
+                                let index = self.doc.sch.components.len() - 1;
+                                self.doc.connect_placed_component(index);
                                 self.status = format!("{n} を配置");
                                 self.changed();
-                                self.sel = vec![self.doc.sch.components.len() - 1];
+                                self.sel = vec![index];
                             }
                             Err(e) => self.status = e,
                         }
