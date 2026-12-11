@@ -29,7 +29,7 @@ Files are plain Qucs-S `.sch`, so everything opens in Qucs-S too.
 A port of Qucs-S' own `spice_netlist()` rules; its output matches `qucs-s -n --ngspice`
 (`tests/netlist_parity.py` simulates the same schematics both ways and compares every vector).
 
-* Analyses: `.TR` (lin), `.AC` (lin/log), `.DC` (operating point), `.NOISE` (spectra and integrated totals), `NutmegEq` (`let`), `SpicePar` (`.PARAM`)
+* Analyses: `.TR` (lin), `.AC` (lin/log), `.DC` (operating point), `.NOISE` (spectra and integrated totals), `.SP` (`Pac` ports, lin/log, without noise parameters), `NutmegEq` (`let`), `SpicePar` (`.PARAM`)
 * `Eqn` supports circuit parameters and expressions over AC, transient and DC voltages and currents. Qucsator-specific vectors such as `S[2,1]` require fallback.
 * Sweeps: single or nested `.SW` blocks for AC or TR (lin/log/list/const, up to 1,000 combinations), sweeping R/L/C or a numeric `SpicePar` parameter
 * Parts: R/L/C, GND, DC/AC/pulse/rect sources, diode, BJT, MOSFET, JFET, op-amp, VCVS/VCCS/CCVS/CCCS, current and voltage probes,

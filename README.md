@@ -46,7 +46,7 @@ Python 版 [qucs-s-mcp](../20261119_Qucs-S-mcp) では「AI が見ている画�
 Qucs-S の `spice_netlist()` と同じ変換規則を Rust に移植したもので、出力は `qucs-s -n --ngspice` と同等です
 （`tests/netlist_parity.py` で両者のシミュレーション結果が一致することを確認）。
 
-* 解析: `.TR`（lin）、`.AC`（lin / log）、`.DC`（動作点）、`.NOISE`（スペクトルと積分値）、`NutmegEq`（`let` 式）、`SpicePar`（`.PARAM`）
+* 解析: `.TR`（lin）、`.AC`（lin / log）、`.DC`（動作点）、`.NOISE`（スペクトルと積分値）、`.SP`（`Pac` ポート、lin / log、ノイズパラメータなし）、`NutmegEq`（`let` 式）、`SpicePar`（`.PARAM`）
 * `Eqn` の定数・数式による部品値と、AC / 過渡 / DC の電圧・電流から計算する式に対応。Qucsator 固有のベクトル形式（例 `S[2,1]`）は対象外
 * スイープ: AC / TR に単段または入れ子の `.SW`（lin / log / list / const、最大1000組）。対象は R / L / C または数値の `SpicePar`
 * 部品: R / L / C、GND、Vdc / Idc / Vac / Iac / Vpulse / Ipulse / Vrect / Irect、ダイオード、BJT、MOSFET、JFET、

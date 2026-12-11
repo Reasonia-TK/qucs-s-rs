@@ -113,7 +113,37 @@ def compare(sch):
     return a, bad
 
 
+def coax_s_parameters():
+    path = OUT / "coax_two_ports.sch"
+    path.write_text("""<Qucs Schematic 26.2.0>
+<Components>
+  <Pac P1 1 100 200 18 -26 0 1 "1" 1 "50 Ohm" 1 "0 dBm" 1 "1 MHz" 0 "0" 0 "26.85" 0 "true" 0 "false" 0>
+  <Pac P2 1 400 200 18 -26 0 1 "2" 1 "50 Ohm" 1 "0 dBm" 0 "1 MHz" 0 "26.85" 0 "true" 0 "true" 0>
+  <GND * 1 100 230 0 0 0 0>
+  <GND * 1 400 230 0 0 0 0>
+  <COAX Line1 1 250 100 -26 16 0 0 "2.29" 1 "0" 0 "1" 0 "2.95 mm" 0 "0.9 mm" 0 "1500 mm" 1 "0" 0 "26.85" 0>
+  <.AC AC1 1 80 520 -5 35 0 0 "lin" 1 "1 MHz" 1 "200 MHz" 1 "20" 1 "no" 0>
+  <.SP SP1 1 150 550 0 29 0 0 "lin" 1 "1 MHz" 1 "200 MHz" 1 "20" 1 "no" 0 "1" 0 "2" 0 "no" 0 "no" 0>
+</Components>
+<Wires>
+  <100 170 100 100 "" 0 0 0 "">
+  <100 100 220 100 "in" 150 75 0 "">
+  <280 100 400 100 "out" 330 75 0 "">
+  <400 100 400 170 "" 0 0 0 "">
+</Wires>
+""", encoding="utf-8")
+    result = simulate(path, "builtin")
+    ac, sp = result["analyses"]
+    assert ac["kind"] == "ac" and ac["points"] == 20 and ac["vectors"]["v(out)"]["mag_min"] > 0.30
+    assert sp["kind"] == "sp" and sp["points"] == 20 and sp["scale"] == "frequency"
+    assert sp["vectors"]["s_2_1"]["mag_min"] > 0.99
+    assert sp["vectors"]["s_1_1"]["mag_max"] < 0.07
+    assert close(sp["vectors"]["s_2_1"]["last"], sp["vectors"]["s_1_2"]["last"], rel=1e-6)
+    print("ok   coax two-port AC and S-parameters with zero conductor and dielectric loss")
+
+
 def main():
+    coax_s_parameters()
     amplifier = ROOT / "examples" / "inverting_amp.sch"
     coax = OUT / "parity_coax.sch"
     coax_circuit = amplifier.read_text(encoding="utf-8").replace(

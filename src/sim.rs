@@ -562,6 +562,8 @@ fn kind_from_title(t: &str) -> &'static str {
     let word = |w: &str| t.split(|c: char| !c.is_alphanumeric()).any(|x| x == w);
     if t.contains("dc transfer") {
         "dc"
+    } else if word("sp") || t.contains("s-parameter") {
+        "sp"
     } else if word("ac") {
         "ac"
     } else if word("transient") {
@@ -596,6 +598,8 @@ fn si_unit(u: &str) -> String {
         "degree" | "degrees" => "°".into(),
         "radian" | "radians" => "rad".into(),
         "impedance" => "Ω".into(),
+        "admittance" => "S".into(),
+        "s-param" => String::new(),
         "notype" | "" => String::new(),
         _ => u.to_string(),
     }

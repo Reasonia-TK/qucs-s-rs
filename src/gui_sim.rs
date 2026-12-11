@@ -112,6 +112,7 @@ impl AnalysisKey {
     fn label(&self) -> String {
         let kind = match self.kind.as_str() {
             "ac" => "AC",
+            "sp" => "Sパラメータ",
             "tran" => "過渡",
             "dc" => "DC",
             "op" => "動作点",

@@ -45,11 +45,11 @@ impl std::fmt::Display for BuildError {
 pub const OP_OUTPUT: &str = "spice4qucs.op.ngspice.dc.print";
 
 /// Analysis types the built-in netlister translates.
-pub const SUPPORTED_SIMS: [&str; 4] = [".AC", ".TR", ".DC", ".NOISE"];
+pub const SUPPORTED_SIMS: [&str; 5] = [".AC", ".TR", ".DC", ".NOISE", ".SP"];
 /// Component types the built-in netlister translates.
-pub const SUPPORTED_COMPONENTS: [&str; 30] = [
+pub const SUPPORTED_COMPONENTS: [&str; 31] = [
     "R", "C", "L", "GND", "Vdc", "Idc", "Vac", "Iac", "Vpulse", "Ipulse", "Vrect", "Irect", "Diode", "_BJT", "_MOSFET", "JFET", "OpAmp", "VCVS", "VCCS", "CCVS", "CCCS", "IProbe", "VProbe",
-    "S4Q_Ieqndef", "src_eqndef", "S4Q_V", "S4Q_I", "Sub", "Port", "COAX",
+    "S4Q_Ieqndef", "src_eqndef", "S4Q_V", "S4Q_I", "Sub", "Port", "COAX", "Pac",
 ];
 /// Whether the built-in netlister translates this component or simulation type.
 pub fn is_supported(typ: &str) -> bool {
@@ -161,7 +161,7 @@ pub(crate) fn component_refdes(typ: &str, name: &str) -> Option<String> {
         "CCCS" => "F",
         "S4Q_Ieqndef" | "src_eqndef" => "B",
         "OpAmp" => return Some(format!("B_{name}")),
-        "IProbe" => return Some(format!("V{name}")),
+        "IProbe" | "Pac" => return Some(format!("V{name}")),
         "VProbe" => return Some(format!("E{name}")),
         "Sub" | "COAX" | "Lib" => return Some(format!("X{name}")),
         _ => return None,
@@ -204,6 +204,40 @@ struct Ctx<'a> {
     osdi_models: BTreeSet<PathBuf>,
     unsupported: BTreeSet<String>,
     needs_coax: bool,
+}
+
+fn pac_source(c: &Component, device: &str, pos: &str, neg: &str) -> Result<String, String> {
+    let z = normalized_sweep_value(&prop(c, "Z")).filter(|&z| z > 0.0)
+        .ok_or("port impedance must be a positive number")?;
+    let port = prop(c, "Num").trim().parse::<u32>().ok().filter(|&n| n > 0)
+        .ok_or("port number must be a positive integer")?;
+    // Qucs-S 26.2 inserts Phase before the three trailing source options.
+    let (phase, enable_tran, load_only) = if c.props.len() >= 8 {
+        (prop_at(c, 4), prop_at(c, 6), prop_at(c, 7))
+    } else {
+        ("0".into(), prop(c, "EnableTran"), prop(c, "LoadOnly"))
+    };
+    let power = prop(c, "P");
+    let power = power.trim();
+    if power.is_empty() || load_only == "true" {
+        return Ok(format!("{device} {pos} {neg} dc 0 ac 0 portnum {port} z0 {z}\n"));
+    }
+    let dbm = power.strip_suffix("dBm").unwrap_or(power).trim().parse::<f64>()
+        .ok().filter(|n| n.is_finite()).ok_or("built-in Pac requires a single numeric power in dBm")?;
+    let v = (8.0 * z / 1000.0).sqrt() * 10f64.powf(dbm / 20.0);
+    if !v.is_finite() {
+        return Err("Pac amplitude is out of range".into());
+    }
+    let mut line = format!("{device} {pos} {neg} dc 0 ac {v}");
+    if enable_tran == "true" {
+        let f = normalized_sweep_value(&prop(c, "f")).filter(|&f| f >= 0.0)
+            .ok_or("built-in Pac requires a single numeric transient frequency")?;
+        let phase = phase.trim().parse::<f64>().ok().filter(|n| n.is_finite())
+            .ok_or("built-in Pac requires a single numeric transient phase")?;
+        let _ = write!(line, " SIN(0 {v} {f} 0 0 {phase})");
+    }
+    let _ = writeln!(line, " portnum {port} z0 {z}");
+    Ok(line)
 }
 
 /// Netlist the components of one schematic level. `nodes[pin]` gives a pin's node.
@@ -255,6 +289,10 @@ fn components(sch: &Schematic, node: &dyn Fn(usize, usize) -> String, cx: &mut C
             "Idc" => {
                 let _ = writeln!(out, "{} {} {} DC {}", device, n(1), n(0), v0());
             }
+            "Pac" => match pac_source(c, device, &n(0), &n(1)) {
+                Ok(line) => out.push_str(&line),
+                Err(error) => { cx.unsupported.insert(format!("{} ({error})", c.name)); }
+            },
             "Vac" | "Iac" => {
                 let (a, b, off) = if t == "Vac" { (n(0), n(1), "VO") } else { (n(1), n(0), "IO") };
                 let amp = v0();
@@ -879,6 +917,24 @@ fn noise_command(c: &Component, sch: &Schematic, conn: &Connectivity, names: &[S
     Ok(format!("noise {output} {source} {kind} {points} {} {} {summary}", normalize_value(&start), normalize_value(&stop)))
 }
 
+fn sp_command(c: &Component) -> Result<String, String> {
+    let start = normalized_sweep_value(&prop(c, "Start")).filter(|&f| f > 0.0)
+        .ok_or("start frequency must be positive")?;
+    let stop = normalized_sweep_value(&prop(c, "Stop")).filter(|&f| f >= start)
+        .ok_or("stop frequency must be at least the start frequency")?;
+    let points = prop(c, "Points").trim().parse::<u32>().ok().filter(|&n| n > 0)
+        .ok_or("the number of points must be a positive integer")?;
+    match prop(c, "Type").as_str() {
+        "lin" => Ok(format!("sp lin {points} {start} {stop}")),
+        "log" => {
+            let decades = (stop.log10() - start.log10()).ceil().max(1.0);
+            let per_decade = ((points - 1) as f64 / decades).ceil().max(1.0);
+            Ok(format!("sp dec {per_decade} {start} {stop}"))
+        }
+        _ => Err("built-in S-parameter analysis supports lin or log".into()),
+    }
+}
+
 /// Build the netlist; `Err` lists what the built-in netlister cannot translate.
 pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Path>, mode: Mode) -> Result<Netlist, BuildError> {
     let names = node_names(sch, conn)?;
@@ -893,6 +949,7 @@ pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Pat
     }
     let active = |t: &'static str| active_of(sch, t);
     let mut sweeps = HashMap::new();
+    let mut sp_vectors = Vec::new();
     if mode == Mode::Simulations {
         for c in sch.components.iter().filter(|c| c.typ.starts_with('.') && is_active(c)) {
             if !SUPPORTED_SIMS.contains(&c.typ.as_str()) && c.typ != ".SW" {
@@ -908,6 +965,25 @@ pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Pat
         for c in active(".TR") {
             if prop(c, "Type") != "lin" {
                 cx.unsupported.insert(format!(".TR type '{}'", prop(c, "Type")));
+            }
+        }
+        if active(".SP").next().is_some() {
+            let ports: Vec<_> = active("Pac").collect();
+            let numbers: BTreeSet<_> = ports.iter().filter_map(|p| prop(p, "Num").trim().parse::<usize>().ok()).collect();
+            if ports.is_empty() || !numbers.iter().copied().eq(1..=ports.len()) {
+                return Err(BuildError::Invalid("S-parameter analysis requires active Pac ports numbered consecutively from 1".into()));
+            }
+            for c in active(".SP") {
+                if prop(c, "Noise") == "yes" || !matches!(prop(c, "Type").as_str(), "lin" | "log") {
+                    cx.unsupported.insert(format!("{} (built-in S-parameter analysis supports lin/log without noise parameters)", c.name));
+                }
+            }
+            for prefix in ["s", "y", "z"] {
+                for i in 1..=ports.len() {
+                    for j in 1..=ports.len() {
+                        sp_vectors.push(format!("{prefix}_{i}_{j}"));
+                    }
+                }
             }
         }
         match build_sweep_chains(sch) {
@@ -1007,6 +1083,10 @@ pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Pat
                 let _ = writeln!(s, "{l}");
             }
             ".DC" => s.push_str("op\n"),
+            ".SP" => {
+                let command = sp_command(c).map_err(|error| BuildError::Invalid(format!("{}: {error}", c.name)))?;
+                let _ = writeln!(s, "{command}");
+            }
             ".NOISE" => {
                 let command = noise_command(c, sch, conn, &names)
                     .map_err(|error| BuildError::Invalid(format!("{}: {error}", c.name)))?;
@@ -1032,7 +1112,7 @@ pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Pat
                 }
             }
         }
-        let mut all = nods.clone();
+        let mut all = if c.typ == ".SP" { sp_vectors.clone() } else { nods.clone() };
         all.extend(dep);
         if c.typ == ".DC" {
             let _ = writeln!(s, "print {} > spice4qucs.{sim_name}.ngspice.dc.print", all.join(" "));
