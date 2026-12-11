@@ -115,6 +115,23 @@ def compare(sch):
 
 def main():
     amplifier = ROOT / "examples" / "inverting_amp.sch"
+    coax = OUT / "parity_coax.sch"
+    coax_circuit = amplifier.read_text(encoding="utf-8").replace(
+        "</Components>",
+        '  <COAX Line1 1 140 260 -26 16 0 0 "2.29" 1 "0.022e-6" 0 "1" 0 "2.95 mm" 0 "0.9 mm" 0 "1500 mm" 1 "4e-4" 0 "26.85" 0>\n</Components>',
+    ).replace(
+        '  <100 260 190 260 "in" 157 227 45 "">',
+        '  <100 260 110 260 "in" 100 225 5 "">\n  <170 260 190 260 "" 0 0 0 "">',
+    )
+    # The Qucs-S reference model can abort during the transient, so compare AC
+    # separately and verify that the corrected model reaches the requested stop.
+    coax.write_text("".join(
+        line for line in coax_circuit.splitlines(keepends=True) if not line.lstrip().startswith("<.TR ")
+    ), encoding="utf-8")
+    coax_transient = OUT / "coax_transient.sch"
+    coax_transient.write_text(coax_circuit.replace('"3 ms"', '"100 us"').replace('"601"', '"21"'), encoding="utf-8")
+    transient = next(a for a in simulate(coax_transient, "builtin")["analyses"] if a["kind"] == "tran")
+    assert close(transient["vectors"]["time"]["last"], 100e-6, rel=0, abs_=1e-12), transient
     equations = OUT / "parity_eqn.sch"
     equations.write_text(amplifier.read_text(encoding="utf-8").replace('"10k" 1', '"rin" 1', 1).replace(
         "</Components>",
@@ -128,7 +145,7 @@ def main():
         '  <.NOISE NOISE2 1 280 650 0 47 0 0 "log" 1 "1 Hz" 1 "10 kHz" 1 "25" 1 "v(out)" 1 "V1" 1 "2" 0>\n'
         "</Components>",
     ), encoding="utf-8")
-    files = [build_zoo(), amplifier, equations, noise, ROOT / "examples" / "arxiv1902_02074_rf_plasma.sch"]
+    files = [build_zoo(), amplifier, coax, equations, noise, ROOT / "examples" / "arxiv1902_02074_rf_plasma.sch"]
     e2e = OUT / "two_stage.sch"
     if e2e.exists():
         files.append(e2e)

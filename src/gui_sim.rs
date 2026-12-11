@@ -453,11 +453,13 @@ impl App {
                 close = ui.button("閉じる").clicked();
             });
             if let Some(detail) = blocker.detail().filter(|s| !s.is_empty()) {
-                ui.collapsing("エラーの詳細", |ui| {
-                    egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
-                        ui.add(egui::Label::new(detail).selectable(true));
+                egui::CollapsingHeader::new("エラーの詳細")
+                    .default_open(matches!(blocker, Blocker::Failed(_)))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                            ui.add(egui::Label::new(detail).selectable(true));
+                        });
                     });
-                });
             }
             if matches!(blocker, Blocker::MissingQucs(_)) {
                 ui.small("QUCS_RS_NETLISTER=auto で自動切り替えます。標準の場所以外にインストールした場合は QUCS_S_PATH を設定してください。");
