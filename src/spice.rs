@@ -935,6 +935,33 @@ fn sp_command(c: &Component) -> Result<String, String> {
     }
 }
 
+fn add_coax_dc_references(sch: &Schematic, conn: &Connectivity, names: &[String], deck: &mut String) {
+    let mut used: BTreeSet<_> = deck.lines().filter_map(|line| line.split_whitespace().next())
+        .map(str::to_ascii_lowercase).collect();
+    let mut number = 0;
+    for (net, name) in conn.nets.iter().zip(names).filter(|(_, name)| name.as_str() != "0") {
+        let mut parts = net.pins.iter().map(|&pi| conn.pins[pi].comp).filter(|&ci| is_active(&sch.components[ci]));
+        let Some(first) = parts.next() else { continue };
+        let mut distinct = false;
+        if sch.components[first].typ != "C" || !parts.all(|ci| {
+            distinct |= ci != first;
+            sch.components[ci].typ == "C"
+        }) || !distinct {
+            continue;
+        }
+        // The LTRA cable needs a DC operating point for AC/SP. Give each
+        // capacitor-only junction a weak reference without shunting other nets.
+        loop {
+            number += 1;
+            let id = format!("r_qucs_rs_dc_ref_{number}");
+            if used.insert(id.clone()) {
+                let _ = writeln!(deck, "* DC reference for capacitor-only junction\n{id} {name} 0 1e12");
+                break;
+            }
+        }
+    }
+}
+
 /// Build the netlist; `Err` lists what the built-in netlister cannot translate.
 pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Path>, mode: Mode) -> Result<Netlist, BuildError> {
     let names = node_names(sch, conn)?;
@@ -1000,6 +1027,9 @@ pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Pat
     };
     if !cx.unsupported.is_empty() {
         return Err(BuildError::Unsupported(cx.unsupported.into_iter().collect()));
+    }
+    if mode == Mode::Simulations && cx.needs_coax && (active(".AC").next().is_some() || active(".SP").next().is_some()) {
+        add_coax_dc_references(sch, conn, &names, &mut comps);
     }
 
     let mut s = String::new();
