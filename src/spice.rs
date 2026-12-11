@@ -47,9 +47,9 @@ pub const OP_OUTPUT: &str = "spice4qucs.op.ngspice.dc.print";
 /// Analysis types the built-in netlister translates.
 pub const SUPPORTED_SIMS: [&str; 3] = [".AC", ".TR", ".DC"];
 /// Component types the built-in netlister translates.
-pub const SUPPORTED_COMPONENTS: [&str; 29] = [
+pub const SUPPORTED_COMPONENTS: [&str; 30] = [
     "R", "C", "L", "GND", "Vdc", "Idc", "Vac", "Iac", "Vpulse", "Ipulse", "Vrect", "Irect", "Diode", "_BJT", "_MOSFET", "JFET", "OpAmp", "VCVS", "VCCS", "CCVS", "CCCS", "IProbe", "VProbe",
-    "S4Q_Ieqndef", "src_eqndef", "S4Q_V", "S4Q_I", "Sub", "Port",
+    "S4Q_Ieqndef", "src_eqndef", "S4Q_V", "S4Q_I", "Sub", "Port", "COAX",
 ];
 /// Whether the built-in netlister translates this component or simulation type.
 pub fn is_supported(typ: &str) -> bool {
@@ -163,7 +163,7 @@ pub(crate) fn component_refdes(typ: &str, name: &str) -> Option<String> {
         "OpAmp" => return Some(format!("B_{name}")),
         "IProbe" => return Some(format!("V{name}")),
         "VProbe" => return Some(format!("E{name}")),
-        "Sub" => return Some(format!("X{name}")),
+        "Sub" | "COAX" => return Some(format!("X{name}")),
         _ => return None,
     };
     Some(refdes(name, letter))
@@ -201,6 +201,7 @@ struct Ctx<'a> {
     /// subcircuit definitions: file -> (subckt name, text)
     subckts: Vec<(PathBuf, String, String)>,
     unsupported: BTreeSet<String>,
+    needs_coax: bool,
 }
 
 /// Netlist the components of one schematic level. `nodes[pin]` gives a pin's node.
@@ -398,6 +399,18 @@ fn components(sch: &Schematic, node: &dyn Fn(usize, usize) -> String, cx: &mut C
                 }
                 let _ = writeln!(out, "{s}");
             }
+            "COAX" => {
+                cx.needs_coax = true;
+                let _ = write!(out, "{device} {} 0 {} 0 qucs_rs_coax", n(0), n(1));
+                for (parameter, property) in [
+                    ("De", "D"), ("Di", "d"), ("L", "L"), ("er", "er"),
+                    ("mur", "mur"), ("rho", "rho"), ("tand", "tand"),
+                ] {
+                    let value = normalize_value(&prop(c, property));
+                    let _ = write!(out, " {parameter}={value}");
+                }
+                out.push('\n');
+            }
             "Sub" => match subcircuit(c, cx) {
                 Ok((sub_name, npins)) => {
                     let mut s = device.to_string();
@@ -457,7 +470,10 @@ fn node_names(sch: &Schematic, conn: &Connectivity) -> Result<Vec<String>, Build
 
 /// Qucs-S passes through ambiguous labels too. Check the same schematic and
 /// subcircuit net names before delegating the ngspice export to it.
-pub(crate) fn validate_file_node_names(path: &Path) -> Result<(), String> {
+pub(crate) fn validate_qucs_input(
+    path: &Path,
+    check_version: impl Fn(&Path, &str) -> Result<(), String>,
+) -> Result<(), String> {
     let bytes = crate::schematic::read_file(path)?
         .ok_or_else(|| format!("schematic not found: {}", path.display()))?;
     let Ok(sch) = Schematic::parse(&String::from_utf8_lossy(&bytes)) else {
@@ -465,6 +481,7 @@ pub(crate) fn validate_file_node_names(path: &Path) -> Result<(), String> {
         return Ok(());
     };
     let validate = |path: &Path, sch: &Schematic| {
+        check_version(path, &sch.version)?;
         let conn = Connectivity::build(sch, path.parent());
         node_names(sch, &conn).map(|_| ()).map_err(|error| format!("{}: {error}", path.display()))
     };
@@ -532,11 +549,12 @@ fn subcircuit(c: &Component, cx: &mut Ctx) -> Result<(String, usize), BuildError
     cx.depth += 1;
     {
         let sd = sdir.clone();
-        let mut inner = Ctx { dir: sd.as_deref(), depth: cx.depth, subckts: std::mem::take(&mut cx.subckts), unsupported: std::mem::take(&mut cx.unsupported) };
+        let mut inner = Ctx { dir: sd.as_deref(), depth: cx.depth, subckts: std::mem::take(&mut cx.subckts), unsupported: std::mem::take(&mut cx.unsupported), needs_coax: false };
         let node = |ci: usize, k: usize| pin_net(ci, k).map(|n| names[n].clone()).unwrap_or_else(|| format!("_nc_{ci}_{k}"));
         components(&sub, &node, &mut inner, &mut body)?;
         cx.subckts = inner.subckts;
         cx.unsupported = inner.unsupported;
+        cx.needs_coax |= inner.needs_coax;
     }
     cx.depth -= 1;
     // ngspice resolves subcircuit names case-insensitively across the netlist.
@@ -557,7 +575,7 @@ fn subcircuit(c: &Component, cx: &mut Ctx) -> Result<(String, usize), BuildError
 /// Build the netlist; `Err` lists what the built-in netlister cannot translate.
 pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Path>, mode: Mode) -> Result<Netlist, BuildError> {
     let names = node_names(sch, conn)?;
-    let mut cx = Ctx { dir, depth: 0, subckts: Vec::new(), unsupported: BTreeSet::new() };
+    let mut cx = Ctx { dir, depth: 0, subckts: Vec::new(), unsupported: BTreeSet::new(), needs_coax: false };
     let mut comps = String::new();
     let pin_node: HashMap<(usize, usize), usize> = conn.pins.iter().map(|p| ((p.comp, p.pin), p.net)).collect();
     let node = |ci: usize, k: usize| pin_node.get(&(ci, k)).map(|&n| names[n].clone()).unwrap_or_else(|| format!("_nc_{ci}_{k}"));
@@ -596,6 +614,10 @@ pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Pat
     let _ = writeln!(s, "* qucs-s-rs {}  {title}", env!("CARGO_PKG_VERSION"));
     s.push_str(".func limexp(x) {x<80.0?exp(x):exp(80)*(x-80)}\n.func step(x) {u(x)}\n.func stp(x)  {u(x)}\n");
     write_parameters(sch, &mut s);
+    if cx.needs_coax {
+        s.push_str(include_str!("../data/coax.cir"));
+        s.push('\n');
+    }
     for (_, _, text) in &cx.subckts {
         s.push_str(text);
     }
@@ -862,6 +884,25 @@ mod tests {
             assert!(is_supported(t));
         }
         assert!(!is_supported(".HB"));
+    }
+
+    #[test]
+    fn coax_uses_one_embedded_model_with_each_instances_parameters() {
+        let mut sch = Schematic::new_empty("coax");
+        sch.version = "26.2.0".into();
+        let mut line = crate::library::new_component("COAX", "Line1", 0, 0).unwrap();
+        line.props[5].value = "500 mm".into();
+        let other = crate::library::new_component("COAX", "Line2", 300, 0).unwrap();
+        sch.components.extend([line, other]);
+        let conn = Connectivity::build(&sch, None);
+        let net = build(&sch, &conn, "coax", None, Mode::OperatingPoint).unwrap().text;
+        assert_eq!(net.matches(".SUBCKT qucs_rs_coax ").count(), 1);
+        for (name, length) in [("XLine1", "500MM"), ("XLine2", "1500MM")] {
+            let instance = net.lines().find(|line| line.starts_with(name)).unwrap();
+            let words: Vec<_> = instance.split_whitespace().collect();
+            assert_eq!((words[2], words[4], words[5]), ("0", "0", "qucs_rs_coax"));
+            assert!(instance.contains(&format!(" L={length} ")), "{instance}");
+        }
     }
 
     #[test]

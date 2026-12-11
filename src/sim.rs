@@ -138,6 +138,40 @@ pub fn netlist_qucs_s(sch_path: &Path, out: &Path) -> Result<String, String> {
     run_qucs_netlister(&qucs_s_path()?, sch_path, out, None)
 }
 
+fn qucs_version_series(version: &str) -> Option<(u32, u32)> {
+    let (major, rest) = version.split_once('.')?;
+    let (minor, patch) = rest.split_once('.')?;
+    patch.parse::<u32>().ok()?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+fn reported_qucs_version(output: &str) -> Option<&str> {
+    output.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        if !matches!(words.next()?, "qucs-s" | "qucs") {
+            return None;
+        }
+        words.map(|word| word.trim_start_matches('s')).find(|word| qucs_version_series(word).is_some())
+    })
+}
+
+fn probe_qucs_version(q: &Path, timeout: Duration) -> Option<String> {
+    let mut output = tempfile::tempfile().ok()?;
+    let mut process = cmd(q)
+        .arg("--version")
+        .stdout(output.try_clone().ok()?)
+        .stderr(Stdio::null())
+        .spawn().ok()?;
+    if !wait_for_process(&mut process, "qucs-s --version", timeout).ok()?.success() {
+        return None;
+    }
+    use std::io::{Seek, SeekFrom};
+    output.seek(SeekFrom::Start(0)).ok()?;
+    let mut text = String::new();
+    output.take(4096).read_to_string(&mut text).ok()?;
+    reported_qucs_version(&text).map(str::to_owned)
+}
+
 fn run_qucs_netlister(
     q: &Path,
     sch_path: &Path,
@@ -145,7 +179,25 @@ fn run_qucs_netlister(
     deadline: Option<&SimulationDeadline>,
 ) -> Result<String, String> {
     let sch_path = canonical(sch_path)?;
-    crate::spice::validate_file_node_names(&sch_path)?;
+    let probe_timeout = Duration::from_secs(3);
+    let probe_timeout = match deadline {
+        Some(d) => probe_timeout.min(d.remaining("checking the Qucs-S version")?),
+        None => probe_timeout,
+    };
+    let installed = probe_qucs_version(q, probe_timeout);
+    crate::spice::validate_qucs_input(&sch_path, |file, version| {
+        if let Some(installed) = &installed {
+            // Qucs-S compares the major and minor numbers when loading a file.
+            if qucs_version_series(version) > qucs_version_series(installed) {
+                return Err(format!(
+                    "{} uses Qucs schematic version {version}, but {} is Qucs-S {installed}. \
+                     Set QUCS_S_PATH to a Qucs-S version that supports this schematic.",
+                    file.display(), q.display()
+                ));
+            }
+        }
+        Ok(())
+    })?;
     let parent = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -235,6 +287,15 @@ fn wait_for_process(child: &mut Child, name: &str, timeout: Duration) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_qucs_s_version_and_compares_release_series() {
+        assert_eq!(reported_qucs_version("qucs-s qucs s26.1.1 (b88d6fe)\r\n"), Some("26.1.1"));
+        assert_eq!(reported_qucs_version("qucs-s 26.2.0\n"), Some("26.2.0"));
+        assert_eq!(reported_qucs_version("Qt 6.8.1\n"), None);
+        assert_eq!(qucs_version_series("26.1.2"), qucs_version_series("26.1.1"));
+        assert!(qucs_version_series("26.10.0") > qucs_version_series("26.2.99"));
+    }
 
     #[cfg(any(windows, unix))]
     #[test]
@@ -1314,9 +1375,13 @@ fn run_netlist_until(
     let mut ok = failure.is_none();
     let mut errors: Vec<_> = failure.into_iter().collect();
     let mut warnings = Vec::new();
-    for line in log.lines() {
-        let l = line.to_ascii_lowercase();
+    for line in log.split(['\r', '\n']) {
         let t = line.trim().to_string();
+        let l = t.to_ascii_lowercase();
+        // ngspice can exit successfully and write a partial plot after an abort.
+        if l.ends_with(" simulation(s) aborted") {
+            ok = false;
+        }
         let is_err = ["error", "fatal", "singular matrix", "timestep too small", "no such vector", "unknown model", "could not find", "aborted", "is not converging"]
             .iter()
             .any(|k| l.contains(k));
