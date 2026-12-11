@@ -107,6 +107,25 @@ pub fn find(lib: &str, comp: &str) -> Option<(&'static LibFile, &'static LibComp
     Some((l, c))
 }
 
+pub(crate) fn component_model(c: &Component) -> Option<(&'static LibFile, &'static LibComp)> {
+    find(&c.props.first()?.value, &c.props.get(1)?.value)
+}
+
+pub(crate) fn inline_spice_model(lib: &LibFile, comp: &LibComp) -> Result<String, String> {
+    let bytes = std::fs::read(&lib.path)
+        .map_err(|error| format!("cannot read {}: {error}", lib.path.display()))?;
+    let contents = String::from_utf8_lossy(&bytes);
+    let header = format!("<Component {}>", comp.name);
+    let mut lines = contents.lines().skip_while(|line| line.trim() != header);
+    lines.next();
+    let body = lines.take_while(|line| line.trim() != "</Component>").collect::<Vec<_>>().join("\n");
+    if body.contains("<SpiceIncludes") || body.contains("<SpiceAttach") {
+        return Err("the library entry requires extra model sections or attachments".into());
+    }
+    section(&body, "Spice").map(|model| model.trim().to_string()).filter(|model| !model.is_empty())
+        .ok_or_else(|| "the library entry has no inline SPICE model".into())
+}
+
 fn section<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");

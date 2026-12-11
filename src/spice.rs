@@ -45,7 +45,7 @@ impl std::fmt::Display for BuildError {
 pub const OP_OUTPUT: &str = "spice4qucs.op.ngspice.dc.print";
 
 /// Analysis types the built-in netlister translates.
-pub const SUPPORTED_SIMS: [&str; 3] = [".AC", ".TR", ".DC"];
+pub const SUPPORTED_SIMS: [&str; 4] = [".AC", ".TR", ".DC", ".NOISE"];
 /// Component types the built-in netlister translates.
 pub const SUPPORTED_COMPONENTS: [&str; 30] = [
     "R", "C", "L", "GND", "Vdc", "Idc", "Vac", "Iac", "Vpulse", "Ipulse", "Vrect", "Irect", "Diode", "_BJT", "_MOSFET", "JFET", "OpAmp", "VCVS", "VCCS", "CCVS", "CCCS", "IProbe", "VProbe",
@@ -53,11 +53,11 @@ pub const SUPPORTED_COMPONENTS: [&str; 30] = [
 ];
 /// Whether the built-in netlister translates this component or simulation type.
 pub fn is_supported(typ: &str) -> bool {
-    SUPPORTED_COMPONENTS.contains(&typ) || SUPPORTED_SIMS.contains(&typ) || PASSIVE_BLOCKS.contains(&typ)
+    SUPPORTED_COMPONENTS.contains(&typ) || SUPPORTED_SIMS.contains(&typ) || PASSIVE_BLOCKS.contains(&typ) || matches!(typ, ".SW" | "Lib")
 }
 
 /// Non-electrical blocks that are understood (or safely ignored).
-const PASSIVE_BLOCKS: [&str; 3] = ["NutmegEq", "SpicePar", "GND"];
+const PASSIVE_BLOCKS: [&str; 4] = ["NutmegEq", "SpicePar", "Eqn", "GND"];
 
 fn is_active(c: &Component) -> bool {
     c.active & 3 == 1
@@ -163,7 +163,7 @@ pub(crate) fn component_refdes(typ: &str, name: &str) -> Option<String> {
         "OpAmp" => return Some(format!("B_{name}")),
         "IProbe" => return Some(format!("V{name}")),
         "VProbe" => return Some(format!("E{name}")),
-        "Sub" | "COAX" => return Some(format!("X{name}")),
+        "Sub" | "COAX" | "Lib" => return Some(format!("X{name}")),
         _ => return None,
     };
     Some(refdes(name, letter))
@@ -200,6 +200,8 @@ struct Ctx<'a> {
     depth: usize,
     /// subcircuit definitions: file -> (subckt name, text)
     subckts: Vec<(PathBuf, String, String)>,
+    library_models: HashMap<(PathBuf, String), (String, String)>,
+    osdi_models: BTreeSet<PathBuf>,
     unsupported: BTreeSet<String>,
     needs_coax: bool,
 }
@@ -215,7 +217,7 @@ fn components(sch: &Schematic, node: &dyn Fn(usize, usize) -> String, cx: &mut C
             continue;
         }
         let t = c.typ.as_str();
-        if t.starts_with('.') || PASSIVE_BLOCKS.contains(&t) || t == "Port" || crate::library::is_text_block(t) && t != "Eqn" {
+        if t.starts_with('.') || PASSIVE_BLOCKS.contains(&t) || t == "Port" || crate::library::is_text_block(t) {
             continue;
         }
         let n = |k: usize| node(ci, k);
@@ -422,8 +424,39 @@ fn components(sch: &Schematic, node: &dyn Fn(usize, usize) -> String, cx: &mut C
                 Err(BuildError::Unsupported(parts)) => cx.unsupported.extend(parts),
                 Err(error) => return Err(error),
             },
+            "Lib" => match library_instance(c, cx, device, n) {
+                Ok(instance) => out.push_str(&instance),
+                Err(error) => { cx.unsupported.insert(format!("{} ({error})", c.name)); }
+            },
             _ => {
-                cx.unsupported.insert(t.to_string());
+                if let Some(symbol) = cx.dir.and_then(|dir| crate::verilog_a::symbol_path(dir, t)) {
+                    let shape = crate::verilog_a::read_symbol(&symbol, t).map_err(BuildError::Invalid)?;
+                    let dir = symbol.parent().unwrap_or(Path::new("."));
+                    let osdi = crate::verilog_a::model_path(dir, t).ok_or_else(|| BuildError::Invalid(format!(
+                        "{} needs {t}.osdi. Compile the model with OpenVAF and put it beside {} or set NGSPICE_OSDI_DIR.",
+                        c.name, symbol.display()
+                    )))?;
+                    cx.osdi_models.insert(crate::sim::canonical(&osdi).map_err(BuildError::Invalid)?);
+                    let instance = format!("N_{}", c.name);
+                    register_device(&mut ids, &instance, &c.name)?;
+                    let model = format!("qucs_rs_osdi_{}", c.name);
+                    let _ = write!(out, "{instance}");
+                    for pin in 0..shape.shape.ports.len() {
+                        let _ = write!(out, " {}", n(pin));
+                    }
+                    let _ = writeln!(out, " {model}");
+                    let _ = write!(out, ".MODEL {model} {t}");
+                    if c.props.len() > shape.params.len() {
+                        return Err(BuildError::Invalid(format!("{} has more properties than {}", c.name, symbol.display())));
+                    }
+                    for (i, param) in shape.params.iter().enumerate() {
+                        let value = c.props.get(i).map_or(param.default.as_str(), |p| p.value.as_str());
+                        let _ = write!(out, " {}={}", param.name, normalize_value(value));
+                    }
+                    out.push('\n');
+                } else {
+                    cx.unsupported.insert(t.to_string());
+                }
             }
         }
     }
@@ -486,7 +519,7 @@ pub(crate) fn validate_qucs_input(
         node_names(sch, &conn).map(|_| ()).map_err(|error| format!("{}: {error}", path.display()))
     };
     validate(path, &sch)?;
-    for (file, bytes) in crate::hier::subcircuit_sources(path, &bytes)? {
+    for (file, bytes) in crate::hier::schematic_sources(path, &bytes)? {
         if let Some(bytes) = bytes {
             if let Ok(sub) = Schematic::parse(&String::from_utf8_lossy(&bytes)) {
                 validate(&file, &sub)?;
@@ -514,6 +547,82 @@ fn resolve(file: &str, dir: Option<&Path>) -> PathBuf {
     } else {
         dir.map(|d| d.join(p)).unwrap_or_else(|| p.to_path_buf())
     }
+}
+
+fn library_instance(
+    c: &Component, cx: &mut Ctx<'_>, device: &str, node: impl Fn(usize) -> String,
+) -> Result<String, String> {
+    let (lib, component) = crate::qlib::component_model(c).ok_or("library component not found")?;
+    if !lib.ngspice_ok || !component.has_spice {
+        return Err("library component has no compatible SPICE model".into());
+    }
+    let pins = component.symbol.shape.ports.len();
+    let key = (lib.path.clone(), component.name.clone());
+    if !cx.library_models.contains_key(&key) {
+        let model = crate::qlib::inline_spice_model(lib, component)?;
+        let name = format!("qucs_rs_lib_{}", cx.library_models.len() + 1);
+        let model = local_library_subcircuit(&model, &name, pins)?;
+        cx.library_models.insert(key.clone(), (name, model));
+    }
+    let (name, _) = &cx.library_models[&key];
+    let mut instance = format!("{device} 0");
+    for i in 0..pins {
+        let _ = write!(instance, " {}", node(i));
+    }
+    let _ = write!(instance, " {name}");
+    for (param, value) in component.symbol.params.iter().zip(c.props.iter().skip(2)) {
+        let _ = write!(instance, " {}={}", param.name, normalize_value(&value.value));
+    }
+    instance.push('\n');
+    Ok(instance)
+}
+
+fn local_library_subcircuit(model: &str, name: &str, pins: usize) -> Result<String, String> {
+    let mut inside = false;
+    let mut complete = false;
+    let mut body = String::new();
+    let mut lines = model.lines().peekable();
+    while let Some(line) = lines.next() {
+        let mut tokens = line.split_whitespace();
+        let directive = tokens.next().unwrap_or("").to_ascii_lowercase();
+        match directive.as_str() {
+            ".subckt" if !inside && !complete => {
+                let original = tokens.next().ok_or("missing library subcircuit name")?;
+                let args = line.trim_start().split_once(char::is_whitespace)
+                    .and_then(|(_, rest)| rest.trim_start().strip_prefix(original))
+                    .ok_or("missing library subcircuit pin declaration")?;
+                if lines.peek().is_some_and(|line| line.trim_start().starts_with('+')) {
+                    return Err("library subcircuit has a continued pin declaration".into());
+                }
+                let terminals = tokens.take_while(|arg| !arg.contains('=') && !arg.eq_ignore_ascii_case("params:")).count();
+                if terminals != pins + 1 || pins == 0 {
+                    return Err("library model pins do not match its symbol and ground pin".into());
+                }
+                let _ = writeln!(body, ".SUBCKT {name}{args}");
+                inside = true;
+            }
+            ".ends" if inside => {
+                let _ = writeln!(body, ".ENDS {name}");
+                inside = false;
+                complete = true;
+            }
+            "" => {}
+            comment if comment.starts_with('*') => {
+                let _ = writeln!(body, "{line}");
+            }
+            ".subckt" | ".ends" | ".include" | ".inc" | ".incpslt" | ".inclt" | ".lib" | ".control" | ".endc" | ".end" => {
+                return Err("expected a single self-contained SPICE subcircuit".into());
+            }
+            _ if inside => {
+                let _ = writeln!(body, "{line}");
+            }
+            _ => return Err("expected a single self-contained SPICE subcircuit".into()),
+        }
+    }
+    if !complete {
+        return Err("library model is missing a complete .SUBCKT/.ENDS block".into());
+    }
+    Ok(body)
 }
 
 /// Define (once) the `.SUBCKT` of a `Sub` component; returns its name and pin count.
@@ -549,10 +658,12 @@ fn subcircuit(c: &Component, cx: &mut Ctx) -> Result<(String, usize), BuildError
     cx.depth += 1;
     {
         let sd = sdir.clone();
-        let mut inner = Ctx { dir: sd.as_deref(), depth: cx.depth, subckts: std::mem::take(&mut cx.subckts), unsupported: std::mem::take(&mut cx.unsupported), needs_coax: false };
+        let mut inner = Ctx { dir: sd.as_deref(), depth: cx.depth, subckts: std::mem::take(&mut cx.subckts), library_models: std::mem::take(&mut cx.library_models), osdi_models: std::mem::take(&mut cx.osdi_models), unsupported: std::mem::take(&mut cx.unsupported), needs_coax: false };
         let node = |ci: usize, k: usize| pin_net(ci, k).map(|n| names[n].clone()).unwrap_or_else(|| format!("_nc_{ci}_{k}"));
         components(&sub, &node, &mut inner, &mut body)?;
         cx.subckts = inner.subckts;
+        cx.library_models = inner.library_models;
+        cx.osdi_models = inner.osdi_models;
         cx.unsupported = inner.unsupported;
         cx.needs_coax |= inner.needs_coax;
     }
@@ -567,15 +678,211 @@ fn subcircuit(c: &Component, cx: &mut Ctx) -> Result<(String, usize), BuildError
     }
     let mut text = format!(".SUBCKT {sub_name} {}\n", port_nodes.join(" "));
     write_parameters(&sub, &mut text);
+    crate::equations::Equations::parse(&sub).map_err(|e| BuildError::Unsupported(vec![e]))?.write_params(&mut text);
     let _ = writeln!(text, "{body}.ENDS");
     cx.subckts.push((path, sub_name.clone(), text));
     Ok((sub_name, ports.len()))
 }
 
+struct Sweep {
+    parameter: String,
+    target: String,
+    restore: Option<String>,
+    values: Vec<f64>,
+}
+
+fn build_sweep(sch: &Schematic, c: &Component) -> Result<Sweep, String> {
+    let raw = prop(c, "Param");
+    let param = raw.trim();
+    let control_name = |name: &str| !name.is_empty() && name.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_');
+    if !control_name(param) {
+        return Err(format!("unsupported sweep parameter '{param}'"));
+    }
+    let (target, restore) = if let Some(part) = sch.components.iter().find(|p| p.name.eq_ignore_ascii_case(param)) {
+        let device = component_refdes(&part.typ, &part.name).filter(|_| {
+            is_active(part) && matches!(part.typ.as_str(), "R" | "L" | "C")
+        }).ok_or_else(|| format!("cannot sweep component '{param}'"))?;
+        (device, None)
+    } else {
+        let nominal = sch.components.iter().filter(|p| matches!(p.typ.as_str(), "SpicePar" | "Eqn") && is_active(p))
+            .flat_map(|p| &p.props)
+            .filter_map(|p| p.value.split_once('='))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case(param))
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.contains(char::is_whitespace) && normalized_sweep_value(value).is_some())
+            .ok_or_else(|| format!("'{param}' is not a numeric .PARAM defined in this schematic"))?;
+        (param.to_string(), Some(nominal.to_string()))
+    };
+    let kind = prop(c, "Type");
+    let points = prop(c, "Points");
+    let values = match kind.as_str() {
+        "lin" | "log" => {
+            let count = points.trim().parse::<usize>().ok().filter(|n| (1..=1000).contains(n))
+                .ok_or("built-in sweeps require between 1 and 1000 points")?;
+            let start = normalized_sweep_value(&prop(c, "Start")).ok_or("invalid sweep start value")?;
+            let stop = normalized_sweep_value(&prop(c, "Stop")).ok_or("invalid sweep stop value")?;
+            let (lo, hi) = (start.min(stop), start.max(stop));
+            if kind == "log" && lo <= 0.0 {
+                return Err("logarithmic sweep bounds must be positive".into());
+            }
+            let divisor = (count - 1).max(1) as f64;
+            (0..count).map(|i| {
+                if i == 0 {
+                    return lo;
+                }
+                if i + 1 == count {
+                    return hi;
+                }
+                let t = i as f64 / divisor;
+                if kind == "log" { (lo.ln() * (1.0 - t) + hi.ln() * t).exp() } else { lo * (1.0 - t) + hi * t }
+            }).collect()
+        }
+        "list" | "const" => {
+            let values = points.trim().strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(points.trim());
+            let values = values.split(';').map(normalized_sweep_value).collect::<Option<Vec<_>>>()
+                .ok_or("invalid sweep value list")?;
+            if values.len() > 1000 {
+                return Err("built-in sweeps support up to 1000 values".into());
+            }
+            values
+        }
+        _ => return Err(format!("unsupported sweep type '{kind}'")),
+    };
+    Ok(Sweep { parameter: param.to_ascii_lowercase(), target, restore, values })
+}
+
+fn build_sweep_chains(sch: &Schematic) -> Result<HashMap<String, Vec<Sweep>>, String> {
+    let mut links = HashMap::new();
+    let mut names = BTreeSet::new();
+    for component in sch.components.iter().filter(|c| c.typ == ".SW" && is_active(c)) {
+        let name = component.name.to_lowercase();
+        let target = prop(component, "Sim").trim().to_lowercase();
+        let sweep = build_sweep(sch, component).map_err(|error| format!("{} ({error})", component.name))?;
+        if !names.insert(name.clone()) || links.insert(target.clone(), (name, sweep)).is_some() {
+            return Err(format!("ambiguous sweep chain at {}", component.name));
+        }
+    }
+    let mut chains = HashMap::new();
+    for sim in sch.components.iter().filter(|c| is_active(c) && matches!(c.typ.as_str(), ".AC" | ".TR")) {
+        let start = sim.name.to_lowercase();
+        let mut next = start.clone();
+        let mut chain = Vec::new();
+        let mut size = 1usize;
+        let mut targets = BTreeSet::new();
+        while let Some((name, sweep)) = links.remove(&next) {
+            if !targets.insert(sweep.target.to_ascii_lowercase()) {
+                return Err(format!("{} sweeps '{}' more than once", sim.name, sweep.parameter));
+            }
+            size = size.saturating_mul(sweep.values.len());
+            if size > 1000 {
+                return Err(format!("{} exceeds 1000 sweep combinations", sim.name));
+            }
+            chain.push(sweep);
+            next = name;
+        }
+        if !chain.is_empty() {
+            chain.reverse(); // A sweep referencing another sweep is the outer loop.
+            chains.insert(start, chain);
+        }
+    }
+    if !links.is_empty() {
+        return Err("every active .SW must lead to AC or TR through a non-cyclic, unambiguous chain".into());
+    }
+    Ok(chains)
+}
+
+fn write_sweep_start(out: &mut String, sweeps: &[Sweep], name: &str) {
+    let params = sweeps.iter().map(|s| s.parameter.as_str()).collect::<Vec<_>>().join(" ");
+    let _ = writeln!(out, "echo STEP {params} > spice4qucs.{name}.cir.res\nset appendwrite");
+    for (i, sweep) in sweeps.iter().enumerate() {
+        let values = sweep.values.iter().map(|value| value.to_string()).collect::<Vec<_>>().join(" ");
+        let _ = writeln!(out, "foreach qucs_step_{i} {values}");
+    }
+    for (i, sweep) in sweeps.iter().enumerate().filter(|(_, s)| s.restore.is_some()) {
+        let _ = writeln!(out, "alterparam {} = $qucs_step_{i}", sweep.target);
+    }
+    // Reload the combined .PARAM values before changing devices: reset discards
+    // device alterations, including an alteration made by an outer sweep.
+    if sweeps.iter().any(|s| s.restore.is_some()) {
+        out.push_str("reset\n");
+    }
+    for (i, sweep) in sweeps.iter().enumerate().filter(|(_, s)| s.restore.is_none()) {
+        let _ = writeln!(out, "alter {} = $qucs_step_{i}", sweep.target);
+    }
+}
+
+fn write_sweep_end(out: &mut String, sweeps: &[Sweep], name: &str) {
+    let values = (0..sweeps.len()).map(|i| format!("$qucs_step_{i}")).collect::<Vec<_>>().join(" ");
+    let _ = writeln!(out, "echo 0 {values} >> spice4qucs.{name}.cir.res\ndestroy all");
+    for _ in sweeps {
+        out.push_str("end\n");
+    }
+    out.push_str("unset appendwrite\n");
+    for sweep in sweeps {
+        if let Some(nominal) = &sweep.restore {
+            let _ = writeln!(out, "alterparam {} = {nominal}", sweep.target);
+        }
+    }
+    out.push_str("reset\n\n");
+}
+
+fn normalized_sweep_value(value: &str) -> Option<f64> {
+    crate::rftools::parse_value(value).filter(|n| n.is_finite())
+}
+
+fn noise_command(c: &Component, sch: &Schematic, conn: &Connectivity, names: &[String]) -> Result<String, String> {
+    let output = prop(c, "Output");
+    let output = output.trim();
+    let nodes = output.get(2..).and_then(|rest| rest.strip_suffix(')'))
+        .filter(|_| output.get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case("v(")))
+        .ok_or("noise output must be v(node) or v(node, reference)")?;
+    let resolve = |node: &str| {
+        let node = node.trim();
+        if node == "0" || node.eq_ignore_ascii_case("gnd") {
+            return Ok("0".to_string());
+        }
+        if let Some(index) = conn.net_by_name(node).or_else(|| names.iter().position(|name| name.eq_ignore_ascii_case(node))) {
+            return Ok(names[index].clone());
+        }
+        sch.components.iter().find(|p| p.typ == "VProbe" && is_active(p) && p.name.eq_ignore_ascii_case(node))
+            .map(|p| p.name.clone()).ok_or_else(|| format!("no noise output node '{node}'"))
+    };
+    let output = if let Some((pos, neg)) = nodes.split_once(',') {
+        format!("v({},{})", resolve(pos)?, resolve(neg)?)
+    } else {
+        format!("v({})", resolve(nodes)?)
+    };
+    let source = prop(c, "Source");
+    let source = source.trim();
+    if source.is_empty() || source.chars().any(char::is_whitespace) {
+        return Err("noise source must be an independent voltage or current source name".into());
+    }
+    let source = sch.components.iter().find(|p| p.name.eq_ignore_ascii_case(source) && is_active(p))
+        .and_then(|p| component_refdes(&p.typ, &p.name)).unwrap_or_else(|| source.to_string());
+    let start = prop(c, "Start");
+    let stop = prop(c, "Stop");
+    let count = prop(c, "Points").trim().parse::<u32>().ok().filter(|&n| n >= 2).ok_or("noise analysis requires at least two points")?;
+    let (low, high) = normalized_sweep_value(&start).zip(normalized_sweep_value(&stop))
+        .filter(|(a, b)| *a > 0.0 && *a < *b).ok_or("noise frequencies must satisfy 0 < Start < Stop")?;
+    let kind = prop(c, "Type");
+    let (kind, points) = match kind.as_str() {
+        "lin" | "oct" | "dec" => (kind.as_str(), count.to_string()),
+        "log" => ("dec", gnum(((count - 1) as f64 / (high.log10() - low.log10()).ceil().max(1.0)).ceil())),
+        _ => return Err(format!("unsupported noise sweep type '{kind}'")),
+    };
+    let summary = prop(c, "PtsPerSummary");
+    let summary = summary.trim();
+    if !summary.is_empty() && summary.parse::<u32>().is_err() {
+        return Err("PtsPerSummary must be an integer".into());
+    }
+    Ok(format!("noise {output} {source} {kind} {points} {} {} {summary}", normalize_value(&start), normalize_value(&stop)))
+}
+
 /// Build the netlist; `Err` lists what the built-in netlister cannot translate.
 pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Path>, mode: Mode) -> Result<Netlist, BuildError> {
     let names = node_names(sch, conn)?;
-    let mut cx = Ctx { dir, depth: 0, subckts: Vec::new(), unsupported: BTreeSet::new(), needs_coax: false };
+    let mut cx = Ctx { dir, depth: 0, subckts: Vec::new(), library_models: HashMap::new(), osdi_models: BTreeSet::new(), unsupported: BTreeSet::new(), needs_coax: false };
     let mut comps = String::new();
     let pin_node: HashMap<(usize, usize), usize> = conn.pins.iter().map(|p| ((p.comp, p.pin), p.net)).collect();
     let node = |ci: usize, k: usize| pin_node.get(&(ci, k)).map(|&n| names[n].clone()).unwrap_or_else(|| format!("_nc_{ci}_{k}"));
@@ -585,9 +892,10 @@ pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Pat
         sch.components.iter().filter(move |c| c.typ == t && is_active(c))
     }
     let active = |t: &'static str| active_of(sch, t);
+    let mut sweeps = HashMap::new();
     if mode == Mode::Simulations {
         for c in sch.components.iter().filter(|c| c.typ.starts_with('.') && is_active(c)) {
-            if !SUPPORTED_SIMS.contains(&c.typ.as_str()) {
+            if !SUPPORTED_SIMS.contains(&c.typ.as_str()) && c.typ != ".SW" {
                 cx.unsupported.insert(format!("{} simulation", c.typ));
             }
         }
@@ -602,10 +910,18 @@ pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Pat
                 cx.unsupported.insert(format!(".TR type '{}'", prop(c, "Type")));
             }
         }
+        match build_sweep_chains(sch) {
+            Ok(chains) => sweeps = chains,
+            Err(error) => { cx.unsupported.insert(error); }
+        }
     }
-    if active("Eqn").next().is_some() {
-        cx.unsupported.insert("Eqn (Qucs equations)".into());
-    }
+    let equations = match crate::equations::Equations::parse(sch) {
+        Ok(eq) => eq,
+        Err(error) => {
+            cx.unsupported.insert(error);
+            crate::equations::Equations::default()
+        }
+    };
     if !cx.unsupported.is_empty() {
         return Err(BuildError::Unsupported(cx.unsupported.into_iter().collect()));
     }
@@ -614,15 +930,27 @@ pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Pat
     let _ = writeln!(s, "* qucs-s-rs {}  {title}", env!("CARGO_PKG_VERSION"));
     s.push_str(".func limexp(x) {x<80.0?exp(x):exp(80)*(x-80)}\n.func step(x) {u(x)}\n.func stp(x)  {u(x)}\n");
     write_parameters(sch, &mut s);
+    equations.write_params(&mut s);
     if cx.needs_coax {
         s.push_str(include_str!("../data/coax.cir"));
         s.push('\n');
+    }
+    let mut models: Vec<_> = cx.library_models.values().collect();
+    models.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, model) in models {
+        s.push_str(model);
     }
     for (_, _, text) in &cx.subckts {
         s.push_str(text);
     }
     s.push_str(&comps);
     s.push_str("\n.control\n\n");
+    for path in &cx.osdi_models {
+        let name = path.to_str().filter(|s| !s.contains(['\'', '\r', '\n']))
+            .ok_or_else(|| BuildError::Invalid(format!("cannot quote OSDI path {}", path.display())))?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let _ = writeln!(s, "pre_osdi '{name}'");
+    }
 
     if mode == Mode::OperatingPoint {
         let _ = write!(s, "op\nprint all > {OP_OUTPUT}\ndestroy all\nreset\n\nexit\n.endc\n.END\n");
@@ -650,6 +978,11 @@ pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Pat
     // document order, like Qucs-S
     for c in sch.components.iter().filter(|c| SUPPORTED_SIMS.contains(&c.typ.as_str()) && is_active(c)) {
         let sim_name = c.name.to_lowercase();
+        let output_name = sim_name.replace(' ', "_");
+        let sweep = sweeps.get(&sim_name);
+        if let Some(chain) = sweep {
+            write_sweep_start(&mut s, chain, &output_name);
+        }
         match c.typ.as_str() {
             ".AC" => {
                 let (f1, f2) = (num(&prop(c, "Start")), num(&prop(c, "Stop")));
@@ -674,9 +1007,18 @@ pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Pat
                 let _ = writeln!(s, "{l}");
             }
             ".DC" => s.push_str("op\n"),
+            ".NOISE" => {
+                let command = noise_command(c, sch, conn, &names)
+                    .map_err(|error| BuildError::Invalid(format!("{}: {error}", c.name)))?;
+                let _ = writeln!(s, "{command}\nprint inoise_total onoise_total > spice4qucs.{output_name}.cir.noise\nsetplot previous");
+            }
             _ => {}
         }
-        let mut dep = Vec::new();
+        let sweep_values = sweep.into_iter().flatten().enumerate()
+            .filter(|(_, step)| step.restore.is_some())
+            .map(|(i, step)| (step.parameter.clone(), format!("$qucs_step_{i}")))
+            .collect();
+        let mut dep = equations.write_results(&mut s, &c.typ, &sweep_values);
         for e in active("NutmegEq") {
             let used = prop_at(e, 0).to_lowercase();
             let numbered = used.chars().next().map(|ch| ch.is_alphabetic()).unwrap_or(false) && used.chars().last().map(|ch| ch.is_ascii_digit()).unwrap_or(false);
@@ -694,10 +1036,16 @@ pub fn build(sch: &Schematic, conn: &Connectivity, title: &str, dir: Option<&Pat
         all.extend(dep);
         if c.typ == ".DC" {
             let _ = writeln!(s, "print {} > spice4qucs.{sim_name}.ngspice.dc.print", all.join(" "));
+        } else if c.typ == ".NOISE" {
+            let _ = writeln!(s, "write spice4qucs.{output_name}.raw all");
         } else if !all.is_empty() {
-            let _ = writeln!(s, "write spice4qucs.{}.plot {}", sim_name.replace(' ', "_"), all.join(" "));
+            let _ = writeln!(s, "write spice4qucs.{output_name}.plot {}", all.join(" "));
         }
-        s.push_str("destroy all\nreset\n\n");
+        if let Some(chain) = sweep {
+            write_sweep_end(&mut s, chain, &output_name);
+        } else {
+            s.push_str("destroy all\nreset\n\n");
+        }
     }
     s.push_str("exit\n.endc\n.END\n");
     Ok(Netlist { text: s, node_names: names })
@@ -908,7 +1256,10 @@ mod tests {
     #[test]
     fn unsupported_is_reported() {
         let mut sch = Schematic::new_empty("t");
-        sch.components.push(crate::library::new_component("Eqn", "Eqn1", 0, 0).unwrap());
+        let mut eqn = crate::library::new_component("Eqn", "Eqn1", 0, 0).unwrap();
+        eqn.props.truncate(1);
+        eqn.props[0].value = "spec=S[2,1]".into();
+        sch.components.push(eqn);
         sch.components.push(crate::library::new_component(".HB", "HB1", 0, 100).unwrap());
         let conn = Connectivity::build(&sch, None);
         let Err(BuildError::Unsupported(e)) = build(&sch, &conn, "t", None, Mode::Simulations) else {

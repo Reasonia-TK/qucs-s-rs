@@ -35,8 +35,9 @@ Python 版 [qucs-s-mcp](../20261119_Qucs-S-mcp) では「AI が見ている画�
 * Rust 1.94 以上（ビルド時のみ）
 * シミュレーションを使う場合: [ngspice](https://ngspice.sourceforge.io/)  
   既定の場所（`C:\Spice64\bin`）か PATH から自動検出。別の場所なら `NGSPICE_PATH`
-* [Qucs-S](https://ra3xdh.github.io/) は**任意**。ネットリストは内蔵のネットリスタが生成し、内蔵で扱えない部品・解析
-  （パラメータスイープ、Qucs の `Eqn`、HB、ノイズ、Verilog-A、Lib 部品など）があるときだけ Qucs-S を使います（`QUCS_S_PATH`）
+* [Qucs-S](https://ra3xdh.github.io/) は**任意**。内蔵で扱えない部品・解析
+  （未対応の `Eqn` の式、追加ファイルを必要とする Lib 部品など）のネットリスト生成に使います（`QUCS_S_PATH`）。
+  ライブラリの検索・表示には `QUCS_S_LIBRARY` で指定したフォルダの `.lib` ファイルも使えます。
 
 描画・編集・配線・チェック・TR/AC/DC シミュレーションは Qucs-S 無しで動きます。
 
@@ -45,11 +46,17 @@ Python 版 [qucs-s-mcp](../20261119_Qucs-S-mcp) では「AI が見ている画�
 Qucs-S の `spice_netlist()` と同じ変換規則を Rust に移植したもので、出力は `qucs-s -n --ngspice` と同等です
 （`tests/netlist_parity.py` で両者のシミュレーション結果が一致することを確認）。
 
-* 解析: `.TR`（lin）、`.AC`（lin / log）、`.DC`（動作点）、`NutmegEq`（`let` 式）、`SpicePar`（`.PARAM`）
+* 解析: `.TR`（lin）、`.AC`（lin / log）、`.DC`（動作点）、`.NOISE`（スペクトルと積分値）、`NutmegEq`（`let` 式）、`SpicePar`（`.PARAM`）
+* `Eqn` の定数・数式による部品値と、AC / 過渡 / DC の電圧・電流から計算する式に対応。Qucsator 固有のベクトル形式（例 `S[2,1]`）は対象外
+* スイープ: AC / TR に単段または入れ子の `.SW`（lin / log / list / const、最大1000組）。対象は R / L / C または数値の `SpicePar`
 * 部品: R / L / C、GND、Vdc / Idc / Vac / Iac / Vpulse / Ipulse / Vrect / Irect、ダイオード、BJT、MOSFET、JFET、
   オペアンプ、VCVS / VCCS / CCVS / CCCS、電流・電圧プローブ、B ソース（`S4Q_Ieqndef` / `src_eqndef` / `S4Q_V` / `S4Q_I`）、
-  サブ回路（`Sub` + `Port`、入れ子可）
+  同軸線路（`COAX`）、サブ回路（`Sub` + `Port`、入れ子可）、単一の自己完結した SPICE サブ回路を持つ `Lib` 部品
 * 切り替え: `QUCS_RS_NETLISTER=auto`（既定）/ `builtin` / `qucs-s`。MCP の `get_component_type` は `builtin_netlist` で対応可否を返す
+
+Verilog-A のコンパクトモデルには OSDI 対応の ngspice を使います。
+回路図と同じフォルダに `<モデル名>_symbol.json` と、OpenVAF でコンパイル済みの `<モデル名>.osdi` を置いてください。
+`.osdi` は `NGSPICE_OSDI_DIR` でも指定できます。MCP の `add_components` ではシンボルの `Model` を部品タイプに指定します。
 
 ## ビルド
 

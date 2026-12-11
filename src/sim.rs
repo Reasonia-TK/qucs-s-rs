@@ -68,15 +68,17 @@ pub fn qucs_s_path() -> Result<PathBuf, String> {
 }
 
 pub fn ngspice_path() -> Result<PathBuf, String> {
-    let qbin = qucs_s_path().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     first_existing(&[
         std::env::var_os("NGSPICE_PATH").map(PathBuf::from),
         which("ngspice_con"),
         Some(PathBuf::from(r"C:\Spice64\bin\ngspice_con.exe")),
-        qbin.as_ref().map(|d| d.join("ngspice_con.exe")),
         which("ngspice"),
-        qbin.as_ref().map(|d| d.join("ngspice")),
     ])
+    .or_else(|| {
+        let q = qucs_s_path().ok()?;
+        let bin = q.parent()?;
+        first_existing(&[Some(bin.join("ngspice_con.exe")), Some(bin.join("ngspice"))])
+    })
     .ok_or_else(|| "ngspice not found. Set NGSPICE_PATH to ngspice_con.exe / ngspice.".to_string())
 }
 
@@ -492,11 +494,7 @@ pub struct Plot {
 
 impl Plot {
     pub fn scale(&self) -> Option<&Vector> {
-        if self.kind == "op" {
-            None
-        } else {
-            self.vectors.first()
-        }
+        self.vectors.first().filter(|v| self.kind != "op" && !(self.kind == "noise" && v.name == "inoise_total"))
     }
     pub fn vector(&self, name: &str) -> Option<&Vector> {
         let n = name.trim().to_ascii_lowercase();
@@ -592,6 +590,8 @@ fn si_unit(u: &str) -> String {
         "time" => "s".into(),
         "voltage" => "V".into(),
         "current" => "A".into(),
+        "voltage-density" => "V/√Hz".into(),
+        "current-density" => "A/√Hz".into(),
         "decibel" => "dB".into(),
         "degree" | "degrees" => "°".into(),
         "radian" | "radians" => "rad".into(),
@@ -753,6 +753,26 @@ fn parse_print(text: &str, name: &str) -> Plot {
     Plot { name: name.into(), base: name.into(), kind: "op".into(), title: "Operating point".into(), vectors, sweep: None }
 }
 
+fn parse_noise_totals(text: &str, name: &str) -> Result<Vec<Plot>, String> {
+    let mut scalar = parse_print(text, name);
+    scalar.vectors.retain(|v| matches!(v.name.as_str(), "inoise_total" | "onoise_total"));
+    let (groups, remainder) = scalar.vectors.as_chunks::<2>();
+    if !remainder.is_empty() || groups.is_empty() {
+        return Err("incomplete integrated noise results".into());
+    }
+    groups.iter().map(|pair| {
+        if pair[0].name == pair[1].name {
+            return Err("incomplete integrated noise results".into());
+        }
+        let mut vectors = pair.to_vec();
+        vectors.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Plot {
+            name: name.into(), base: name.into(), kind: "noise".into(),
+            title: "Integrated Noise".into(), vectors, sweep: None,
+        })
+    }).collect()
+}
+
 fn sweep_steps(text: &str) -> Vec<Value> {
     let mut names: Vec<String> = Vec::new();
     let mut out = Vec::new();
@@ -780,6 +800,9 @@ fn sweep_steps(text: &str) -> Vec<Value> {
 
 fn short_name(f: &str, netlist: &str) -> String {
     let Some(name) = f.strip_prefix("spice4qucs.") else { return f.to_string() };
+    if let Some(base) = name.strip_suffix(".cir.noise") {
+        return format!("{base}.total");
+    }
     // A suffix is a Qucs-S sweep marker only if this netlist writes the
     // corresponding metadata. It may also be part of a literal analysis name.
     for suffix in [
@@ -804,8 +827,11 @@ fn short_name(f: &str, netlist: &str) -> String {
 }
 
 fn sweep_metadata_path(workdir: &Path, output: &str, netlist: &str) -> Option<PathBuf> {
-    (!output.ends_with(".print"))
-        .then(|| workdir.join(format!("spice4qucs.{}.cir.res", short_name(output, netlist))))
+    (!output.ends_with(".print")).then(|| {
+        let base = output.strip_prefix("spice4qucs.").and_then(|name| name.strip_suffix(".cir.noise"))
+            .map_or_else(|| short_name(output, netlist), str::to_owned);
+        workdir.join(format!("spice4qucs.{base}.cir.res"))
+    })
 }
 
 fn output_files(net: &str) -> Vec<String> {
@@ -1409,7 +1435,12 @@ fn run_netlist_until(
                 plots.push(plot);
             }
         } else {
-            let mut sub = match parse_raw(&data, &base) {
+            let parsed = if f.ends_with(".cir.noise") {
+                parse_noise_totals(&String::from_utf8_lossy(&data), &base)
+            } else {
+                parse_raw(&data, &base)
+            };
+            let mut sub = match parsed {
                 Ok(plots) => plots,
                 Err(error) => {
                     errors.push(format!("invalid simulation output '{f}': {error}"));
@@ -1417,14 +1448,10 @@ fn run_netlist_until(
                     continue;
                 }
             };
-            let steps = if sub.len() > 1 {
-                sweep_metadata_path(&workdir, f, net)
-                    .and_then(|path| fs::read_to_string(path).ok())
-                    .map(|text| sweep_steps(&text))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let steps = sweep_metadata_path(&workdir, f, net)
+                .and_then(|path| fs::read_to_string(path).ok())
+                .map(|text| sweep_steps(&text))
+                .unwrap_or_default();
             let n = sub.len();
             for (k, pl) in sub.iter_mut().enumerate() {
                 pl.base = base.clone();
@@ -1438,6 +1465,9 @@ fn run_netlist_until(
             ok = false;
         }
     }
+    // Put the frequency-domain analyses before the scalar totals for default
+    // plot selection, regardless of the netlister's file write order.
+    plots.sort_by_key(|p| p.kind == "noise" && p.scale().is_none());
     errors.truncate(30);
     warnings.truncate(30);
     let tail: String = log.chars().rev().take(4000).collect::<Vec<_>>().into_iter().rev().collect();

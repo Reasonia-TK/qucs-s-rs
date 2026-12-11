@@ -108,13 +108,27 @@ def compare(sch):
             for f in set(la[k]) & set(lb[k]):
                 if f in ("n", "unit", "complex"):
                     continue
-                if not close(la[k][f], lb[k][f]):
+                if not close(la[k][f], lb[k][f], abs_=1e-16 if an[name]["kind"] == "noise" else 1e-9):
                     bad.append(f"{name}.{k}.{f}: {la[k][f]} vs {lb[k][f]}")
     return a, bad
 
 
 def main():
-    files = [build_zoo(), ROOT / "examples" / "inverting_amp.sch", ROOT / "examples" / "arxiv1902_02074_rf_plasma.sch"]
+    amplifier = ROOT / "examples" / "inverting_amp.sch"
+    equations = OUT / "parity_eqn.sch"
+    equations.write_text(amplifier.read_text(encoding="utf-8").replace('"10k" 1', '"rin" 1', 1).replace(
+        "</Components>",
+        '  <Eqn Eqn1 1 80 650 0 0 0 0 "rin=scale*5000" 1 "scale=2" 1 "gain=dB(out.v/in.v)" 1 '
+        '"square=gain^2" 1 "trans=out.Vt*scale" 1 "yes" 0>\n</Components>',
+    ), encoding="utf-8")
+    noise = OUT / "parity_noise.sch"
+    noise.write_text(amplifier.read_text(encoding="utf-8").replace(
+        "</Components>",
+        '  <.NOISE NOISE1 1 80 650 0 47 0 0 "lin" 1 "1 Hz" 1 "10 kHz" 1 "25" 1 "v(out)" 1 "V1" 1 "" 0>\n'
+        '  <.NOISE NOISE2 1 280 650 0 47 0 0 "log" 1 "1 Hz" 1 "10 kHz" 1 "25" 1 "v(out)" 1 "V1" 1 "2" 0>\n'
+        "</Components>",
+    ), encoding="utf-8")
+    files = [build_zoo(), amplifier, equations, noise, ROOT / "examples" / "arxiv1902_02074_rf_plasma.sch"]
     e2e = OUT / "two_stage.sch"
     if e2e.exists():
         files.append(e2e)

@@ -5,6 +5,7 @@ mod check;
 mod diagram;
 mod doc;
 mod edit;
+mod equations;
 mod gui;
 mod hier;
 mod icon_pixels;
@@ -25,6 +26,7 @@ mod sim;
 mod spice;
 mod synth;
 mod theme;
+mod verilog_a;
 
 use std::path::PathBuf;
 

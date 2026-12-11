@@ -20,18 +20,26 @@ Files are plain Qucs-S `.sch`, so everything opens in Qucs-S too.
 * Windows 11 (Linux and macOS build and pass CI; CJK UI fonts are picked up from Noto CJK / Hiragino when present)
 * Rust 1.94+ (to build)
 * For simulation: [ngspice](https://ngspice.sourceforge.io/) — found in `C:\Spice64\bin` or on `PATH`, else set `NGSPICE_PATH`
-* [Qucs-S](https://ra3xdh.github.io/) is **optional**: the built-in netlister writes the ngspice netlist; Qucs-S is only used
-  for parts and analyses it cannot translate (parameter sweeps, Qucs `Eqn`, HB, noise, Verilog-A, `Lib` parts, ...). Set `QUCS_S_PATH` if it is not found.
+* [Qucs-S](https://ra3xdh.github.io/) is **optional**. Netlist generation falls back to it for unsupported parts and analyses, such as
+  unsupported Qucs `Eqn` expressions and `Lib` parts with external model dependencies. Set `QUCS_S_PATH` if it is not found.
+  The library browser can also read `.lib` files from a directory specified by `QUCS_S_LIBRARY`.
 
 ### Built-in netlister
 
 A port of Qucs-S' own `spice_netlist()` rules; its output matches `qucs-s -n --ngspice`
 (`tests/netlist_parity.py` simulates the same schematics both ways and compares every vector).
 
-* Analyses: `.TR` (lin), `.AC` (lin/log), `.DC` (operating point), `NutmegEq` (`let`), `SpicePar` (`.PARAM`)
+* Analyses: `.TR` (lin), `.AC` (lin/log), `.DC` (operating point), `.NOISE` (spectra and integrated totals), `NutmegEq` (`let`), `SpicePar` (`.PARAM`)
+* `Eqn` supports circuit parameters and expressions over AC, transient and DC voltages and currents. Qucsator-specific vectors such as `S[2,1]` require fallback.
+* Sweeps: single or nested `.SW` blocks for AC or TR (lin/log/list/const, up to 1,000 combinations), sweeping R/L/C or a numeric `SpicePar` parameter
 * Parts: R/L/C, GND, DC/AC/pulse/rect sources, diode, BJT, MOSFET, JFET, op-amp, VCVS/VCCS/CCVS/CCCS, current and voltage probes,
-  B-sources (`S4Q_Ieqndef`, `src_eqndef`, `S4Q_V`, `S4Q_I`), subcircuits (`Sub` + `Port`, nested)
+  B-sources (`S4Q_Ieqndef`, `src_eqndef`, `S4Q_V`, `S4Q_I`), coaxial lines (`COAX`), subcircuits (`Sub` + `Port`, nested),
+  and `Lib` parts with a single self-contained SPICE subcircuit
 * `QUCS_RS_NETLISTER=auto` (default) | `builtin` | `qucs-s`; MCP `get_component_type` reports `builtin_netlist`
+
+Verilog-A compact models require an OSDI-enabled ngspice build. Put
+`<model>_symbol.json` and the OpenVAF-compiled `<model>.osdi` next to the schematic.
+`NGSPICE_OSDI_DIR` is also searched for the compiled model. In MCP `add_components`, use the symbol's `Model` as the component type.
 
 ## Build and install
 

@@ -407,6 +407,9 @@ pub fn place(c: &Component, sch_dir: Option<&Path>) -> Placed {
     let ext = match c.typ.as_str() {
         "Lib" => crate::qlib::lib_symbol(c),
         "Sub" => crate::qlib::sub_symbol(c, sch_dir),
+        _ if def.is_none() => sch_dir
+            .and_then(|dir| crate::verilog_a::symbol_path(dir, &c.typ))
+            .and_then(|path| crate::verilog_a::read_symbol(&path, &c.typ).ok()),
         _ => None,
     };
     let (mut prims, mut ports, mut bbox, rotated) = match def {

@@ -25,8 +25,8 @@ pub fn sub_file(doc: &Doc, comp: &str) -> Result<PathBuf, String> {
     Ok(abs)
 }
 
-/// Collect the files referenced by active Sub components, including nested references.
-pub(crate) fn subcircuit_sources(path: &Path, contents: &[u8]) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>, String> {
+/// Collect referenced schematics and component libraries, including nested references.
+pub(crate) fn schematic_sources(path: &Path, contents: &[u8]) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>, String> {
     let sch = Schematic::parse(&String::from_utf8_lossy(contents))?;
     let mut sources = BTreeMap::new();
     let mut visited = HashSet::new();
@@ -37,6 +37,22 @@ pub(crate) fn subcircuit_sources(path: &Path, contents: &[u8]) -> Result<BTreeMa
         // each subcircuit was referenced, including missing files.
         if !visited.insert((crate::sim::canonical(&file)?, crate::sim::canonical(dir)?)) {
             continue;
+        }
+        for c in sch.components.iter().filter(|c| c.typ == "Lib" && c.active & 3 == 1) {
+            if let Some((lib, _)) = crate::qlib::component_model(c) {
+                if !sources.contains_key(&lib.path) {
+                    sources.insert(lib.path.clone(), read_file(&lib.path)?);
+                }
+            }
+        }
+        for c in sch.components.iter().filter(|c| c.active & 3 == 1 && crate::library::lib().info(&c.typ).is_none()) {
+            if let Some(symbol) = crate::verilog_a::symbol_path(dir, &c.typ) {
+                for dependency in std::iter::once(symbol).chain(crate::verilog_a::model_path(dir, &c.typ)) {
+                    if !sources.contains_key(&dependency) {
+                        sources.insert(dependency.clone(), read_file(&dependency)?);
+                    }
+                }
+            }
         }
         for c in sch.components.iter().filter(|c| c.typ == "Sub" && c.active & 3 == 1) {
             let Some(prop) = c.props.first().filter(|p| !p.value.is_empty()) else { continue };

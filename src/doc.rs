@@ -271,6 +271,10 @@ impl Doc {
                 return Err("a Lib component needs \"lib\" and \"comp\" (see search_library)".into());
             };
             crate::qlib::new_lib_component(&l, &cn, &name, snap(x), snap(y))?
+        } else if let Some(symbol) = self.dir().as_deref().filter(|_| lib().info(typ).is_none())
+            .and_then(|dir| crate::verilog_a::symbol_path(dir, typ))
+        {
+            crate::verilog_a::new_component(&symbol, typ, &name, snap(x), snap(y))?
         } else {
             library::new_component(typ, &name, snap(x), snap(y))?
         };
@@ -283,7 +287,7 @@ impl Doc {
         if let Some(m) = mirror {
             c.mirror = m as i32;
         }
-        apply_props(&mut c, props)?;
+        apply_props_in(&mut c, props, self.dir().as_deref())?;
         self.sch.components.push(c);
         let i = self.sch.components.len() - 1;
         self.default_label_pos(i);
@@ -1255,7 +1259,17 @@ fn overlap(a: &[f64; 4], b: &[f64; 4]) -> f64 {
 
 /// Set properties from a JSON object (`{"R": "10k", "Temp": "27"}`); `"name": {"value": .., "show": bool}` also works.
 pub fn apply_props(c: &mut Component, props: &serde_json::Map<String, Value>) -> Result<(), String> {
+    apply_props_in(c, props, None)
+}
+
+pub(crate) fn apply_props_in(
+    c: &mut Component, props: &serde_json::Map<String, Value>, dir: Option<&Path>,
+) -> Result<(), String> {
     let info = lib().info(&c.typ);
+    let osdi = dir.filter(|_| info.is_none() && !props.is_empty())
+        .and_then(|dir| crate::verilog_a::symbol_path(dir, &c.typ))
+        .map(|path| crate::verilog_a::read_symbol(&path, &c.typ))
+        .transpose()?;
     for (k, v) in props {
         if c.typ == "Lib" || c.typ == "Sub" {
             if c.typ == "Lib" && (k == "Lib" || k == "Comp") {
@@ -1286,6 +1300,19 @@ pub fn apply_props(c: &mut Component, props: &serde_json::Map<String, Value>) ->
             ),
             other => (other.to_string(), None),
         };
+        if let Some(symbol) = &osdi {
+            let i = symbol.params.iter().position(|param| param.name.eq_ignore_ascii_case(k))
+                .ok_or_else(|| format!("{} has no Verilog-A parameter '{k}'", c.name))?;
+            while c.props.len() <= i {
+                let p = &symbol.params[c.props.len()];
+                c.props.push(Prop { value: p.default.clone(), display: if p.show { "1" } else { "0" }.into() });
+            }
+            c.props[i].value = val;
+            if let Some(show) = show {
+                c.props[i].display = if show { "1" } else { "0" }.into();
+            }
+            continue;
+        }
         let text_block = library::is_text_block(&c.typ);
         let idx = info.and_then(|i| i.props.iter().position(|p| p.name.eq_ignore_ascii_case(k)));
         match idx {

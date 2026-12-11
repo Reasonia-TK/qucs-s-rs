@@ -1,8 +1,8 @@
 //! MCP server over stdio (JSON-RPC 2.0, newline delimited).
 
 use crate::check;
-use crate::doc::{apply_props, Doc, ExternalChange};
-use crate::hier::subcircuit_sources;
+use crate::doc::{Doc, ExternalChange};
+use crate::hier::schematic_sources;
 use crate::library::{self, lib};
 use crate::render::{build_scene, fit_view, scene_svg, svg_to_png, Decor, Overlay};
 use crate::schematic::{read_file, Schematic};
@@ -44,7 +44,7 @@ impl SavedSimulation {
         for (path, before) in &self.dependencies {
             if &read_file(path)? != before {
                 return Err(format!(
-                    "subcircuit {} changed since the last simulation (run_simulation again)",
+                    "schematic dependency {} changed since the last simulation (run_simulation again)",
                     path.display()
                 ));
             }
@@ -408,7 +408,8 @@ impl Server {
                         d.validate_component_name(&d.sch.components[ci].typ, new_name, Some(ci))?;
                     }
                     if let Some(p) = a.get("props").and_then(|v| v.as_object()) {
-                        apply_props(&mut d.sch.components[ci], p)?;
+                        let dir = d.dir();
+                        crate::doc::apply_props_in(&mut d.sch.components[ci], p, dir.as_deref())?;
                     }
                     let c = &mut d.sch.components[ci];
                     if let Some(r) = i(a, "rotate") {
@@ -784,7 +785,7 @@ impl Server {
                 let source_path = self.saved_schematic_path()?;
                 let path = sim::canonical(&source_path)?;
                 let source_bytes = read_file(&path)?.ok_or_else(|| format!("schematic no longer exists: {}", path.display()))?;
-                let dependencies = subcircuit_sources(&path, &source_bytes)?;
+                let dependencies = schematic_sources(&path, &source_bytes)?;
                 let input = SimulationInput::new(&path, "mcp", &source_bytes)?;
                 let (r, includes) = sim::simulate_tracking_includes(input.path(), timeout_s)?;
                 let mut sum = r.summary();
@@ -813,7 +814,7 @@ impl Server {
                         }
                         o["vectors"] = Value::Object(m);
                     }
-                    let sel: Vec<&sim::Vector> = if names.is_empty() { p.vectors.iter().skip(if p.kind == "op" { 0 } else { 1 }).take(12).collect() } else { names.iter().filter_map(|n| p.vector(n)).collect() };
+                    let sel: Vec<&sim::Vector> = if names.is_empty() { p.vectors.iter().skip(usize::from(p.scale().is_some())).take(12).collect() } else { names.iter().filter_map(|n| p.vector(n)).collect() };
                     if let (Some(sc), false) = (p.scale(), at.is_empty()) {
                         let mut rows = Vec::new();
                         for &x in &at {
@@ -1382,7 +1383,7 @@ mod protocol_tests {
         }
         Schematic::new_empty("leaf").save(&leaf).unwrap();
         let source_bytes = std::fs::read(&root).unwrap();
-        let dependencies = subcircuit_sources(&root, &source_bytes).unwrap();
+        let dependencies = schematic_sources(&root, &source_bytes).unwrap();
         assert_eq!(dependencies.len(), 2);
         let mut server = Server::new();
         server.doc = Some(Doc::open(&root).unwrap());

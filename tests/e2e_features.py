@@ -63,7 +63,10 @@ r, _ = call("connect", nets=[
     labels=["in", "", "out", "", "", "", "", "", ""])
 print("lib amp metrics:", r["metrics"])
 call("add_simulation", kind="ac", props={"Type": "log", "Start": "10 Hz", "Stop": "10 MHz", "Points": "201"})
+net, _ = call("get_netlist", netlister="builtin")
+assert ".SUBCKT qucs_rs_lib_1 " in net
 sim, _ = call("run_simulation")
+assert sim["ok"], sim
 print("lib amp sim ok:", sim["ok"], sim["errors"][:3])
 if sim["ok"]:
     m, img = call("plot_results", analysis="ac1", vectors=["v(out)"], markers=[1000, 100000])
@@ -91,11 +94,22 @@ save(img, "filter.png")
 # ---------------------------------------------------------------- sweep of the load
 sw, _ = call("add_parameter_sweep", sim="AC1", param="RL", start="25", stop="100", points="3")
 print("sweep:", sw["component"])
+net, _ = call("get_netlist", netlister="builtin")
+assert "foreach qucs_step_0 25 62.5 100" in net
 sim, _ = call("run_simulation")
 print("sweep sim ok:", sim["ok"], [a["analysis"] for a in sim["analyses"]][:6])
+assert sim["ok"], sim
+assert [a["sweep"]["rl"] for a in sim["analyses"]] == [25, 62.5, 100]
 m, img = call("plot_results", analysis="ac1", vectors=["v(out)"], markers=[10e6])
 save(img, "filter_sweep.png")
 print("sweep markers:", [(x.get("label"), round(x["value"]["db"], 2)) for x in m["markers"]])
+
+call("add_parameter_sweep", sim="SW1", param="RS", start="25", stop="50", points="2")
+nested, _ = call("run_simulation")
+assert nested["ok"], nested
+assert [a["sweep"] for a in nested["analyses"]] == [
+    {"rs": rs, "rl": rl} for rs in [25, 50] for rl in [25, 62.5, 100]
+]
 
 # ---------------------------------------------------------------- attenuator + tline
 a, _ = call("design_attenuator", topology="pi", atten_db=10, z_in=50, place=False)
